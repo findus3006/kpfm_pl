@@ -58,7 +58,7 @@ it.
 
 Each tab is one workflow: **PL lifetime (PTU)** (time trace, ROIs, lifetime
 fits, lifetime trace and FLIDs), **Antibunching (g2)** (correlation of two
-detectors of a T2 file, g2(0)), **Correlate** (KPFM ↔ PL), **AFM (JPK)**,
+detectors of a T2 or T3 file, g2(0)), **Correlate** (KPFM ↔ PL), **AFM (JPK)**,
 **AFM shift** (drift between up to four scans, manual and by
 cross-correlation) and **Database**. Parameters sit on the left, with
 an explanation on hover, and plots on the right. Every plot can be saved as
@@ -107,7 +107,7 @@ irf = ptu.fit_lifetime(ptu.lifetime_histogram(), n_exp=2, irf=PTU("irf.ptu"))  #
 # The record format (T3/T2, device) is read from the header. Two detectors:
 ptu.set_channels(2)                  # analyse detector 2 only (None = all, summed)
 t1, t2 = ptu.photon_times(1), ptu.photon_times(2)   # photon arrival times in s
-g2 = ptu.g2(channels=(1, 2))         # T2: second-order correlation (antibunching)
+g2 = ptu.g2(channels=(1, 2))         # T2/T3: second-order correlation (antibunching)
 print(g2.meta["g2_0"], g2.meta["g2_0_err"])         # < 0.5: a single emitter
 
 lt = ptu.lifetime_trace(bintime=0.5, n_exp=1)  # Signal: fitted lifetime (ns) per time bin
@@ -223,7 +223,7 @@ jpks = pick_folder(r"D:\Measurements")               # all .jpk files below a ch
 
 | Module | Contents | Manual |
 |--------|----------|--------|
-| [`ptu`](src/kpfm_pl/ptu.py) | `PTU`: time traces, lifetime histograms and fits, lifetime traces, FLID, markers, second-order correlation g2 (T2) | [ptu.md](docs/ptu.md) |
+| [`ptu`](src/kpfm_pl/ptu.py) | `PTU`: time traces, lifetime histograms and fits, lifetime traces, FLID, markers, second-order correlation g2 (T2/T3) | [ptu.md](docs/ptu.md) |
 | [`zurich`](src/kpfm_pl/zurich.py) | `Zurich`: lock-in streams, bin averaging, laser triggers, peak detection | [zurich.md](docs/zurich.md) |
 | [`jpk`](src/kpfm_pl/jpk.py) | `JPK`: calibrated AFM channels, line levelling, force conversion | [jpk.md](docs/jpk.md) |
 | [`match`](src/kpfm_pl/match.py) | `Match`: trigger alignment and shared-grid resampling of KPFM and PL | [match.md](docs/match.md) |

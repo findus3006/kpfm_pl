@@ -1,7 +1,8 @@
 """Antibunching workflow: detector trace, region, second-order correlation (no Qt).
 
-The correlation ``g2(τ)`` of two detectors (``PTU.g2``) needs a T2 file:
-its photons carry time tags at the full timing resolution. The regions are
+The correlation ``g2(τ)`` of two detectors (``PTU.g2``) works on T2 files
+(time tags at the full timing resolution) and on T3 files with two detectors
+(laser pulse number times the period plus the delay). The regions are
 chosen on the trace of the two detectors (``PTU.detector_trace``), which
 neither uses nor changes the detector selection and the cached time trace of
 the *PL lifetime* tab, so both tabs can work on the same file.
@@ -119,11 +120,8 @@ def unavailable_reason(handle: LoadedFile | None) -> str | None:
     ptu = handle.reader
     if getattr(ptu, "is_cw", False):
         return "This continuous-wave file holds no photon records."
-    if ptu.measurement_mode != "T2":
-        return (f"This is a {ptu.measurement_mode} file. The correlation needs a T2 file "
-                "(time tags of every photon at full resolution).")
     if len(ptu.channels) < 2:
-        return (f"This T2 file holds photons of one detector only (channel "
+        return (f"This {ptu.measurement_mode} file holds photons of one detector only (channel "
                 f"{', '.join(map(str, ptu.channels)) or '–'}); the correlation needs two.")
     return None
 
@@ -145,6 +143,9 @@ def describe_g2_file(handle: LoadedFile) -> str:
         else:
             text += ("; no laser sync: enter the laser period for the pulsed g2(0), "
                      "otherwise g2(0) of continuous excitation is computed")
+    elif np.isfinite(ptu.rep_time):
+        text += (f"; laser period {ptu.rep_time * 1e9:.6g} ns from the header, arrival "
+                 f"times to {ptu.resolution * 1e12:.4g} ps (pulse × period + delay)")
     return text + "."
 
 

@@ -703,13 +703,33 @@ comes from a single quantum emitter. A single emitter cannot emit two photons
 at once, so coincidences at zero delay are missing: **antibunching**.
 
 ```python
-ptu = PTU("emitter_t2.ptu")        # T2 file, detectors on channels 1 and 2
+ptu = PTU("emitter.ptu")           # T2 or T3 file, detectors on channels 1 and 2
 g2 = ptu.g2()                      # Signal: coincidences against the lag
 print(g2.meta["g2_0"], g2.meta["g2_0_err"])
 ```
 
-Only **T2 files** are supported: they store the time tag of every photon at
-the full timing resolution of the hardware. A T3 file raises an error.
+**T2 and T3 files** both work, as long as they hold photons of two detectors:
+
+- **T2** stores the time tag of every photon at the full timing resolution
+  of the hardware.
+- **T3** stores the number of the laser pulse and the delay after it; the
+  arrival time is pulse number × laser period + delay (`photon_times`), to
+  the lifetime resolution (`ptu.resolution`, e.g. 40 ps for a MultiHarp at
+  10 MHz; choose `lifetime_binning=` when opening for finer bins). With
+  pulsed excitation this is as good as T2: the two photons of a centre-peak
+  pair are timed against the same laser pulse, and the side peaks only add
+  whole periods, whose tiny error (the period in the header is exact to
+  about 0.1 ppm) stays far below a picosecond. Lags of µs to ms (blinking)
+  are correct too, since the pulse number counts on through the file.
+- **Which to record?** For pulsed excitation T3: it stores one record per
+  photon, while T2 also stores every laser pulse (40 MB/s at 10 MHz, more
+  than a MultiHarp on USB 2 transfers reliably). T2 is needed for
+  continuous excitation and for the PicoHarp 300 with two detectors (it has
+  no free input for the laser sync).
+- A T3 file only records photons inside its delay range. For the MultiHarp
+  this is 164 ns at 5 ps; for a PicoHarp 300 T3 file the 4096 delay bins
+  must cover the whole laser period, or the late photons of each pulse are
+  missing from every peak.
 
 **What is counted.** For every photon of detector `a` and every photon of
 detector `b` within `±max_lag` of it, the time difference `τ = t_b − t_a` is
@@ -735,8 +755,9 @@ centre peak divided by the mean area of the side peaks:
 | `1 − 1/N` | `N` equal, independent emitters |
 | 1 | uncorrelated (classical) light, e.g. laser light |
 
-The laser period comes from the laser sync of the file (MultiHarp, channel
-0). A file without a sync (PicoHarp 300 T2) needs `period=` in s. Every side
+The laser period comes from the file: the header of a T3 file, or the laser
+sync of a T2 file (MultiHarp, channel 0). A T2 file without a sync
+(PicoHarp 300 T2) needs `period=` in s. Every side
 peak whose whole window lies inside the lag range is used (with the default
 `max_lag` of 5.5 periods: five on each side). The error is the Poisson error
 of the areas.
@@ -769,8 +790,8 @@ the time trace of the lifetime analysis.
 | `bintime` | `0.05` | width of the trace bins the region is chosen on (s); keep it much longer than the lags |
 | `channels` | `(1, 2)` | the two detectors `(a, b)` |
 | `max_lag` | 5.5 periods, else 500 ns | largest lag (s) |
-| `lag_bin` | period / 200, else 1 ns | width of one lag bin (s), rounded to whole time tags |
-| `period` | from the sync | laser period (s) for the pulsed `g2(0)`; `None` without a sync: continuous |
+| `lag_bin` | period / 200, else 1 ns | width of one lag bin (s), rounded to whole time tags (T3: whole lifetime bins) |
+| `period` | from the file | laser period (s) for the pulsed `g2(0)` (T3: header, T2: laser sync); `None` without a sync: continuous |
 | `delay` | automatic | lag of the centre peak (s): detector and cable delays. Pulsed: found from the peak comb (all peaks folded onto one period), so it works even without a centre peak; continuous: 0 |
 | `window` | half a period / half a lag bin | half-width of the area around each peak (pulsed) or around the delay (continuous) |
 | `progress` | `None` | callback `progress(done, total)`; raise from it to cancel |
@@ -796,8 +817,14 @@ Notes:
   itself only, which are not counted. Crosstalk between the two detectors
   (a breakdown flash of one detector seen by the other) shows as narrow
   peaks at a fixed lag next to zero.
+- **Unequal side peaks.** If the excited state lives about as long as the
+  laser period, the emitter is often still excited at the next pulse, and
+  the side peaks at ±1 period are lower than the outer ones. `g2(0)` uses
+  the mean of all side peaks; compare `meta["side_areas"]` to see whether
+  this matters for your sample.
 - T2 reading is so far tested on synthetic files only (see
-  [Record formats](#record-formats-t3-and-t2)).
+  [Record formats](#record-formats-t3-and-t2)); g2 of T3 files was checked
+  on MultiHarp 150 recordings.
 
 The pair counting and `g2(0)` are also available on their own, for arrays
 of integer time tags: `photon_correlation(a, b, max_lag, bin_width)`,

@@ -1,4 +1,4 @@
-"""Second-order correlation (g2, antibunching) of T2 files and its helpers."""
+"""Second-order correlation (g2, antibunching) of T2 and T3 files and its helpers."""
 
 import numpy as np
 import pytest
@@ -9,6 +9,7 @@ from ptu_writer import (
     antibunching_events,
     encode_t2,
     encode_t3,
+    t3_photon_events,
     write_ptu,
 )
 
@@ -160,12 +161,53 @@ def test_picoharp_t2_needs_the_period_from_the_user(tmp_path):
     assert pulsed.meta["method"] == "pulsed" and pulsed.meta["g2_0"] < 0.1
 
 
-def test_g2_rejects_t3_files_and_bad_channels(tmp_path):
+def _multiharp_t3(tmp_path, rng, name="mh_t3.ptu", **kwargs):
+    """The same light as :func:`_multiharp`, recorded in T3 mode (delays in ticks)."""
+    _, ticks = antibunching_events(rng, period=PERIOD, sync=False, **kwargs)
+    n_pulses = kwargs.get("n_pulses", 200000)
+    path = write_ptu(tmp_path / name, encode_t3(t3_photon_events(ticks, PERIOD), "generic"),
+                     record_type=GENERIC_T3, global_resolution=PERIOD * TICK,
+                     resolution=TICK, acquisition_ms=int(np.ceil(n_pulses * PERIOD * TICK * 1e3)),
+                     sync_rate=int(round(1 / (PERIOD * TICK))))
+    return path, ticks
+
+
+def test_g2_of_a_t3_file_matches_the_time_tags(tmp_path):
+    rng = np.random.default_rng(7)
+    path, ticks = _multiharp_t3(tmp_path, rng, single=False, brightness=0.05, n_pulses=20000)
+    # native delay bins: pulse x period + delay reproduces every time tag exactly
+    p = PTU(path, lifetime_binning=1)
+    assert p.measurement_mode == "T3" and p.channels == (1, 2)
+    g2 = p.g2(max_lag=2e-7, lag_bin=1e-9)
+    lags, counts = photon_correlation(ticks[1], ticks[2], 2e-7 / TICK, 100)
+    np.testing.assert_array_equal(g2.y, counts)
+    np.testing.assert_allclose(g2.x, lags * TICK)
+    assert g2.meta["period"] == pytest.approx(PERIOD * TICK)       # from the header
+    assert g2.meta["photons"] == {1: ticks[1].size, 2: ticks[2].size}
+
+
+def test_t3_single_emitter_is_antibunched_and_poisson_light_is_not(tmp_path):
+    rng = np.random.default_rng(8)
+    path, _ = _multiharp_t3(tmp_path, rng, "single.ptu", single=True, brightness=0.1)
+    p = PTU(path)                                                   # binned lifetime axis
+    assert p.lifetime_binning > 1
+    meta = p.g2().meta
+    assert meta["method"] == "pulsed" and meta["g2_0"] < 0.1 and meta["mean_side_area"] > 200
+    assert meta["delay"] == pytest.approx(0.0, abs=2e-9)
+    # lag bins are whole lifetime bins of the T3 file
+    assert meta["lag_bin"] / p.resolution == pytest.approx(round(meta["lag_bin"] / p.resolution))
+    # the lifetime analysis state is untouched
+    assert p.selected_channels is None and p._tt_cache == {}
+    path, _ = _multiharp_t3(tmp_path, rng, "poisson.ptu", single=False, brightness=0.1)
+    assert PTU(path).g2().meta["g2_0"] == pytest.approx(1.0, abs=0.15)
+
+
+def test_g2_rejects_bad_channels(tmp_path):
     t3 = PTU(write_ptu(tmp_path / "t3.ptu",
-                       encode_t3([(5, "photon", 1, 100), (9, "photon", 2, 7)], "generic"),
+                       encode_t3([(5, "photon", 1, 100), (9, "photon", 1, 7)], "generic"),
                        record_type=GENERIC_T3, global_resolution=25e-9, resolution=5e-12))
-    with pytest.raises(ValueError, match="T2 file"):
-        t3.g2()
+    with pytest.raises(ValueError, match="no photons on channel"):
+        t3.g2()                                                     # one detector only
     rng = np.random.default_rng(6)
     p, _ = _multiharp(tmp_path, rng, n_pulses=20000)
     with pytest.raises(ValueError, match="no photons on channel"):

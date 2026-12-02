@@ -1,4 +1,4 @@
-"""Antibunching tab: second-order correlation g2 of two detectors of a T2 file."""
+"""Antibunching tab: second-order correlation g2 of two detectors (T2 or T3 file)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,8 @@ class G2Tab(BaseTab):
         self.add_hint(
             "Second-order correlation g2(τ) of two detectors behind a beam splitter "
             "(Hanbury Brown–Twiss), e.g. to prove single-photon emission. Needs a T2 "
-            "file. The file is the one of the 'PL lifetime' tab.\n"
+            "or T3 file with two detectors. The file is the one of the 'PL lifetime' "
+            "tab.\n"
             "1. Choose the two detectors and the bin time of the trace.\n"
             "2. Choose the photons: the whole time window, the on state, or an ROI drawn "
             "on the trace (left-drag draws a box).\n"
@@ -118,10 +119,11 @@ class G2Tab(BaseTab):
                                      "Automatic: 1/200 of the laser period, or 1 ns.")
         f.add_optional_float("period_ns", "Laser period", None, default=100.0,
                              minimum=1e-3, maximum=1e7, step=1, decimals=4, suffix=" ns",
-                             auto_text="from the sync",
+                             auto_text="from the file",
                              tooltip="Spacing of the peaks for the pulsed g2(0). Automatic: "
-                                     "measured from the laser sync of the file. Files "
-                                     "without a sync (PicoHarp 300 T2) need it here; "
+                                     "the laser period of the file (T3: header, T2: "
+                                     "measured from the sync). Files without a sync "
+                                     "(PicoHarp 300 T2) need it here; "
                                      "without it g2(0) of continuous excitation is "
                                      "computed.")
         f.add_optional_float("delay_ns", "Delay", None, default=0.0, minimum=-1e6,

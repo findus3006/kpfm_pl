@@ -307,9 +307,11 @@ start with the full name of the source file.
 The second-order correlation g2(τ) of two detectors behind a beam splitter,
 to show that the light comes from a single emitter (see
 [ptu.md](ptu.md#second-order-correlation-g2-antibunching) for the method). It
-works on the PTU file loaded in *PL lifetime*, which must be a **T2 file**
-with photons on at least two detectors; otherwise the tab says why and stays
-disabled.
+works on the PTU file loaded in *PL lifetime*, a **T2 or T3 file** with
+photons on at least two detectors; otherwise the tab says why and stays
+disabled. For a T3 file the photon arrival times are the laser pulse number
+times the period plus the delay, which is as good as T2 for pulsed
+excitation (see [ptu.md](ptu.md#second-order-correlation-g2-antibunching)).
 
 1. **Detectors and trace**: choose *Detector A* (start) and *Detector B*
    (stop); positive lags mean the photon of B came later. The trace shows the
@@ -327,8 +329,8 @@ disabled.
    - *Max lag* 5.5 laser periods (centre peak plus five side peaks on each
      side), or 500 ns without a period;
    - *Lag bin* 1/200 of the period, or 1 ns;
-   - *Laser period* from the laser sync of the file. For a **PicoHarp 300 T2
-     file** (no sync) enter it here, otherwise g2(0) of continuous
+   - *Laser period* from the file (T3: header, T2: laser sync). For a
+     **PicoHarp 300 T2 file** (no sync) enter it here, otherwise g2(0) of continuous
      excitation is computed and the log says so;
    - *Delay* (detector and cable delays) found from the peak comb;
    - *Peak window ±* half a period.

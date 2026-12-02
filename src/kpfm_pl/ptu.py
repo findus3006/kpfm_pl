@@ -1051,8 +1051,13 @@ class PTU:
 
         Every photon pair of the two detectors within ``±max_lag`` is counted
         by the time difference ``t_b - t_a`` (Hanbury Brown–Twiss setup: one
-        beam splitter, two detectors). Only T2 files are supported: their
-        time tags have the full timing resolution of the hardware.
+        beam splitter, two detectors). T2 files give the arrival times as
+        time tags at the full timing resolution of the hardware; T3 files as
+        laser pulse number times the laser period plus the delay after the
+        pulse (:meth:`photon_times`), to the lifetime resolution
+        :attr:`resolution`. With pulsed excitation both are equivalent: the
+        two photons of a centre-peak pair are timed against the same laser
+        pulse, and side-peak lags only add whole periods.
 
         Parameters
         ----------
@@ -1070,12 +1075,14 @@ class PTU:
             Largest lag in s. Default: 5.5 laser periods with a laser period
             (centre peak plus five side peaks on each side), else 500 ns.
         lag_bin :
-            Width of one lag bin in s, rounded to whole time tags. Default:
+            Width of one lag bin in s, rounded to whole time tags (T3: whole
+            lifetime bins). Default:
             1/200 of the laser period, else 1 ns.
         period :
             Laser repetition period in s for the pulsed ``g2(0)``. Default:
-            the period measured from the laser sync of the file; files
-            without one (PicoHarp 300 T2) need it here. Without any period
+            the laser period of the file (T3: from the header; T2: measured
+            from the laser sync); T2 files without a sync (PicoHarp 300 T2)
+            need it here. Without any period
             the ``g2(0)`` of continuous excitation is computed (see below).
         delay :
             Lag of the centre peak in s (detector and cable delays). ``None``:
@@ -1111,13 +1118,13 @@ class PTU:
         edges and is negligible for bins much longer than the lags.
         """
         self._require_pulsed()
-        if self.measurement_mode != "T2":
-            raise ValueError(f"{self.filepath.stem}: g2 needs a T2 file (time tags of "
-                             f"every photon); this is a {self.measurement_mode} file.")
         pair = self._detector_list(channels)
         if len(pair) != 2 or pair[0] == pair[1]:
             raise ValueError("channels must name two different detectors, e.g. (1, 2).")
-        tick = float(self.timetag_resolution)
+        # Unit of the arrival times: the time tag (T2) or the lifetime bin (T3,
+        # whose times are pulse number x period + delay, see photon_times).
+        tick = float(self.timetag_resolution if self.measurement_mode == "T2"
+                     else self.resolution)
         if period is None and self.has_lifetime and np.isfinite(self.rep_time):
             period = float(self.rep_time)
         if period is not None and (not np.isfinite(period) or period <= 0):

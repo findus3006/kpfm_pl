@@ -171,3 +171,17 @@ def antibunching_events(rng, *, period=10000, n_pulses=200000, brightness=0.05,
         events += [(int(k) * period, "sync", 0) for k in range(n_pulses)]
         events.sort(key=lambda event: (event[0], event[1] != "sync"))
     return events, {d: tick[detector == d] for d in (1, 2)}
+
+
+def t3_photon_events(ticks, period):
+    """T3 events ``(nsync, "photon", detector, dtime)`` of photons given as time tags.
+
+    ``ticks`` maps detector -> arrival times in units of the delay resolution
+    (as returned by :func:`antibunching_events`); the laser pulses come every
+    ``period`` of these units, so each photon is stored as its pulse number
+    and its delay after that pulse, as a T3 measurement records it.
+    """
+    events = [(int(t) // period, "photon", int(d), int(t) % period)
+              for d, times in ticks.items() for t in times]
+    events.sort(key=lambda event: (event[0], event[3]))
+    return events
