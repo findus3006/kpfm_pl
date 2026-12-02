@@ -41,6 +41,8 @@ files; a line reports the number of photons and markers.
 | `lifetime_binning` | `None` | time units combined into one lifetime bin, see [Record formats](#record-formats-t3-and-t2) |
 | `sync_divider` | `None` | T2 files with laser pulses: laser pulses per recorded sync event (`None` = from the sync rate in the file header) |
 | `smooth_rep_rate` | `False` | T3 files: use the laser period from the header rounded to its leading digit (e.g. 100 ns) |
+| `align_detectors` | `True` | line up several detectors in time on their rising edges, see [Aligning the detectors](#aligning-the-detectors) |
+| `detector_delays` | `None` | delays to correct instead, `{detector: delay in s}` (positive: the detector is late) |
 
 What the file tells you after opening:
 
@@ -53,6 +55,7 @@ What the file tells you after opening:
 | `measurement_mode`, `device` | `"T3"` or `"T2"` and the instrument family |
 | `has_lifetime` | whether the photons carry a delay after a laser pulse (`False` for T2 files without laser pulses) |
 | `channels`, `selected_channels` | detectors that recorded photons, and the ones in use (`None` = all) |
+| `detector_delays`, `detector_delay_errors`, `detector_alignment` | delay corrected per detector on opening (s), the uncertainty of each measured delay (s), and how they were obtained (`"rising edges"`, `"given"` or `None`) |
 | `timetag_resolution` | time-tag unit of a T2 file (s) |
 | `is_cw` | continuous-wave T3 file (see below) |
 | `marker` | hardware markers per marker channel (use [`get_markers`](#laser-triggers-and-markers) for times in s) |
@@ -143,7 +146,71 @@ ptu.photon_channel                    # detector of every photon (record order)
 ```
 
 T2 files give the time tags; T3 files the laser pulse number times the period
-plus the delay after the pulse.
+plus the delay after the pulse. Both include the detector alignment (below).
+
+### Aligning the detectors
+
+Every detector sees the photons with its own fixed delay: cable lengths,
+the detector's response time and which edge of its output pulse the TCSPC
+input triggers on (and at which level). Two detectors behind a beam splitter
+can easily differ by a few ns, or by tens of ns if one input is triggered on
+the trailing edge of the pulse. Added together, their decays then have a
+double rise, which spoils the fit window, IRF reconvolution, mean arrival
+times and FLIDs, and the g2 centre peak sits away from zero.
+
+Files with several detectors are therefore **aligned when they are
+opened**: for each detector the rising edge of its decay is located (where
+the rise reaches half its height), and the detector is shifted onto the
+first detector by the difference. The shift is applied to every photon at
+the full timing resolution, before the lifetime bins are formed, so the
+summed decay has one sharp rise and the photon arrival times (and with them
+g2) are corrected too. The opening line reports the result:
+
+```
+LiveViewer_Multiharp_test_…: 1774314 photons, 0 markers. … Detectors aligned to
+detector 1 on the rising edges: 2: +2.892 ± 0.013 ns.
+```
+
+```python
+ptu = PTU("two_apds.ptu")
+ptu.detector_delays                  # {1: 0.0, 2: 2.89e-09}   corrected, in s
+ptu.detector_delay_errors            # {1: 0.0, 2: 1.3e-11}    uncertainty, in s
+PTU("two_apds.ptu", align_detectors=False)          # the recorded times
+PTU("two_apds.ptu", detector_delays={2: 2.9e-9})   # your own delays (s)
+```
+
+Details:
+
+- **Why the rising edge?** The timing information sits in the steep rise,
+  not in the slow decay. On the sample files the rising edges give the delay
+  2–4 times more precisely than comparing the whole decay curves (about
+  10 ps instead of 40 ps for a million photons), and they also work when the
+  two detectors trigger on different pulse edges, which changes the shape of
+  the rise slightly.
+- **Uncertainty.** The photons of each detector are split into eight
+  interleaved subsets; the spread of the delay between them gives
+  `detector_delay_errors`. A delay smaller than three times its uncertainty
+  is not applied (the detectors are equal within the noise). If the
+  uncertainty exceeds 0.25 ns, or a detector has no clear rising edge, it is
+  not aligned and a warning suggests `detector_delays=`. Detectors with
+  fewer than 1000 photons are left alone (noted in the opening line).
+- **Requirements.** The file needs a laser period that its lifetime window
+  covers (T3 files, T2 files with a laser sync). Both detectors must see the
+  same decay, as behind a beam splitter. With spectrally split detectors
+  (different emitters or filters, different lifetimes) align by hand with
+  `detector_delays=`, or switch it off.
+- **T2 files without a laser sync** (PicoHarp 300) have no decay to measure;
+  `detector_delays=` still shifts their time tags, e.g. to centre g2.
+- **The best fix is in the hardware.** Trigger both inputs on the leading
+  edge of the detector pulse (for the usual negative pulses: the falling
+  edge, which also jitters less) and compensate the remaining cable delay
+  with the input offset of the TCSPC unit. The software alignment is for
+  recordings that were made otherwise; results record it
+  (`meta["detector_delays_ns"]`, `fit["detector_delays_ns"]`).
+- A lifetime shift and the detector selection work on the aligned data.
+  A photon that the alignment moves across the end of the laser period
+  belongs to the neighbouring pulse, exactly as if it had been recorded
+  with the corrected delay.
 
 ## Looking at the time trace
 
@@ -792,15 +859,26 @@ the time trace of the lifetime analysis.
 | `max_lag` | 5.5 periods, else 500 ns | largest lag (s) |
 | `lag_bin` | period / 200, else 1 ns | width of one lag bin (s), rounded to whole time tags (T3: whole lifetime bins) |
 | `period` | from the file | laser period (s) for the pulsed `g2(0)` (T3: header, T2: laser sync); `None` without a sync: continuous |
-| `delay` | automatic | lag of the centre peak (s): detector and cable delays. Pulsed: found from the peak comb (all peaks folded onto one period), so it works even without a centre peak; continuous: 0 |
+| `delay` | automatic | lag of the centre peak (s): detector and cable delays. Pulsed: from the rising edges of the two detectors' decays when the file has lifetimes (about 0 after the [detector alignment](#aligning-the-detectors)), otherwise from the peak comb (all peaks folded onto one period, so it works even without a centre peak); continuous: 0. `meta["delay_from"]` says which |
 | `window` | half a period / half a lag bin | half-width of the area around each peak (pulsed) or around the delay (continuous) |
 | `progress` | `None` | callback `progress(done, total)`; raise from it to cancel |
 
 The result's `meta` holds `g2`, `g2_0`, `g2_0_err`, `method` (`"pulsed"` or
 `"continuous"`), `centre_area`, `side_areas` (`{k: area}` for the side
-peaks `k = ±1, ±2, …`), `mean_side_area`, `n_side_peaks` (pulsed), `period`,
-`delay`, `window`, `lag_bin`, `max_lag`, `photons` and `rates` per detector,
-`duration`, `selected_bins`, `roi` and `bintime`.
+peaks `k = ±1, ±2, …`), `mean_side_area`, `n_side_peaks`, `delay_from`
+(pulsed), `period`, `delay`, `window`, `lag_bin`, `max_lag`, `photons` and
+`rates` per detector, `duration`, `selected_bins`, `roi`, `bintime` and, if
+the detectors were aligned on opening, `detector_delays_ns`.
+
+**Why the delay comes from the decays.** The coincidence peaks of a pulsed
+correlogram are the cross-correlation of the two detectors' decays, so both
+place the comb at the same delay. But a correlogram holds only the photon
+*pairs* (a few thousand in the side peaks of a typical measurement), while
+the decays use every photon (millions). When the decay is long compared
+with the laser period, the peaks overlap and the comb barely stands out of
+the noise, and its maximum can be off by several ns; the rising edges of the
+decays are not. g2(0) itself hardly depends on it, because the peak windows
+are half a period wide.
 
 Notes:
 

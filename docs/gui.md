@@ -71,13 +71,24 @@ in [lifetime_fitting.md](lifetime_fitting.md).
 ### Opening a file
 
 Under the file name a line states how the file was recorded (device, T3 or
-T2 mode, detectors).
+T2 mode, detectors) and, for several detectors, how they were aligned.
 
 - **Detector**: files with several detectors offer *All detectors* (summed,
   the default) or one of them. The choice is applied with *Update time
   trace*, used by everything computed from the trace (also in *Correlate*),
   listed in the fit table and recorded in the exports. Opening a file resets
   it.
+- **Align detectors** (files with several detectors, default *Auto*): the
+  detectors are lined up in time when the file is read, by the delay between
+  the rising edges of their decays (cable lengths, trigger edges). The
+  summed decay then has one sharp rise and g2 is centred at zero; the
+  information line gives each delay with its uncertainty, e.g. *2: +2.892 ±
+  0.013 ns*. *Off* keeps the recorded times; *Given delays* corrects the
+  delays you type in (positive: the detector is late; prefilled with the
+  measured ones). Press **Reload with this alignment** to read the file
+  again (fits, ROIs and the lifetime shift are reset); the choice is kept
+  for the files opened afterwards. The fit table lists the corrected delays.
+  See [ptu.md](ptu.md#aligning-the-detectors).
 - **T2 files** with laser pulses on channel 0 behave like T3 files. T2 files
   without laser pulses (PicoHarp 300 with two detectors) have no lifetime
   information: the time trace, triggers, *Correlate* and *Antibunching* work,
@@ -332,7 +343,10 @@ excitation (see [ptu.md](ptu.md#second-order-correlation-g2-antibunching)).
    - *Laser period* from the file (T3: header, T2: laser sync). For a
      **PicoHarp 300 T2 file** (no sync) enter it here, otherwise g2(0) of continuous
      excitation is computed and the log says so;
-   - *Delay* (detector and cable delays) found from the peak comb;
+   - *Delay* (detector and cable delays) from the rising edges of the two
+     detectors' decays when the file has lifetimes (about 0 after the
+     detector alignment), otherwise from the peak comb; the table says
+     which, and lists the delays corrected on loading;
    - *Peak window ±* half a period.
 4. **Compute g2** runs in the background (*Cancel* stops it). The plot shows
    the coincidences against the lag, with the centre peak (red) and the side

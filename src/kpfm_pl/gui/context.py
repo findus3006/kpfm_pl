@@ -79,6 +79,9 @@ class AppContext:
         self.runner = runner or JobRunner()
         self.log = log or LogBus()
         self.settings = settings or QSettings("kpfm_pl", "gui")
+        #: Keyword arguments of the loader per file kind, used for every load
+        #: (e.g. ``{"ptu": {"align_detectors": False}}``).
+        self.load_options: dict[str, dict] = {kind: {} for kind in KINDS}
 
     # ---------------------------------------------------------------- dialogs
     @property
@@ -125,9 +128,13 @@ class AppContext:
     # ---------------------------------------------------------------- loading
     def load_file(self, kind: str, path: str | Path,
                   on_done: Callable[[LoadedFile], None] | None = None):
-        """Load ``path`` as ``kind`` in the background and publish it in the state."""
+        """Load ``path`` as ``kind`` in the background and publish it in the state.
+
+        The loader gets the current :attr:`load_options` of ``kind``.
+        """
         loader = _LOADERS[kind]
         path = Path(path)
+        options = dict(self.load_options.get(kind, {}))
 
         def _loaded(handle: LoadedFile) -> None:
             self.state.set(kind, handle)
@@ -136,8 +143,8 @@ class AppContext:
                 on_done(handle)
 
         self.log.info(f"Loading {path.name} …")
-        return self.runner.submit(f"Loading {path.name}", lambda progress: loader(path),
-                                  _loaded)
+        return self.runner.submit(f"Loading {path.name}",
+                                  lambda progress: loader(path, **options), _loaded)
 
     def open_and_load(self, kind: str) -> None:
         """Ask for a file of ``kind`` and load it."""

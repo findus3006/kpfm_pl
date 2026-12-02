@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
 from ..canvas import PlotPanel
@@ -61,6 +63,7 @@ _SUMMARY_LABELS = {
     "seam_bins": "Seam bins (not fitted)",
     "lifetime_shift_ns": "Lifetime shift (ns)",
     "channels": "Detector channel(s)",
+    "detector_delays": "Detector delays (corrected)",
     "irf_shift_ns": "IRF shift δ (ns)",
     "irf_fwhm_ns": "IRF FWHM (ns)",
     "scatter": "Scatter s (counts)",
@@ -271,6 +274,7 @@ class PTUTab(BaseTab):
         layout.addWidget(c)
         c.setVisible(False)                 # only for files with several detectors
         self._applied_channels = None
+        self._build_alignment(layout)
         f = self.shift_form = ParamForm()
         tip = ("Salvage for recordings with a wrong sync offset, where the decay starts "
                "late in the lifetime window and its tail continues at the window start. "
@@ -287,6 +291,82 @@ class PTUTab(BaseTab):
         layout.addWidget(self.shift_label)
         self._applied_shift = None
         self._update_shift_fields()
+
+    def _build_alignment(self, layout) -> None:
+        """Detector alignment of files with several detectors (applied by reloading)."""
+        a = self.align_form = ParamForm()
+        a.add_choice("mode", "Align detectors", model.ALIGN_MODES, "auto",
+                     tooltip="How the detectors are lined up in time when the file is "
+                             "loaded.\nAuto: each detector is shifted onto detector 1 by "
+                             "the delay between the rising edges of their decays (cables, "
+                             "trigger edges), so the summed decay has one sharp rise and "
+                             "g2 is centred at zero. Delays below three times their "
+                             "uncertainty are not applied.\nOff: the recorded times.\n"
+                             "Given delays: correct the delays entered below (positive: "
+                             "the detector is late).\nApplied with 'Reload with this "
+                             "alignment' and kept for the files opened afterwards.")
+        a.changed.connect(self._update_align_fields)
+        layout.addWidget(a)
+        self.align_box = QWidget()
+        box = QVBoxLayout(self.align_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.align_box)
+        self.align_delays: ParamForm | None = None
+        self.align_button = self.add_button(
+            layout, "Reload with this alignment", self.reload_alignment,
+            tooltip="Read the file again with the chosen alignment. Fits, ROIs and the "
+                    "lifetime shift are reset.")
+        for widget in (a, self.align_box, self.align_button):
+            widget.setVisible(False)        # only for files with several detectors
+
+    def _fill_alignment(self, handle) -> None:
+        """Show the alignment controls for a file with several detectors."""
+        ptu = None if handle is None else handle.reader
+        several = (ptu is not None and not ptu.is_cw and len(ptu.channels) > 1)
+        self.align_form.setVisible(several)
+        self.align_button.setVisible(several)
+        if self.align_delays is not None:
+            self.align_box.layout().removeWidget(self.align_delays)
+            self.align_delays.deleteLater()
+            self.align_delays = None
+        if several:
+            options = self.ctx.load_options.get("ptu", {})
+            mode = model.alignment_mode(options)
+            given = options.get("detector_delays") or {}
+            f = self.align_delays = ParamForm()
+            for c in ptu.channels[1:]:
+                value = given.get(c, ptu.detector_delays.get(c, 0.0)) * 1e9
+                f.add_float(f"d{c}", f"  Detector {c} delay", value, minimum=-1e4,
+                            maximum=1e4, step=0.01, decimals=3, suffix=" ns",
+                            tooltip=f"How much later detector {c} sees the photons than "
+                                    f"detector {ptu.channels[0]}; its photons are moved "
+                                    "that much earlier. Prefilled with the delay applied "
+                                    "on load.")
+            self.align_box.layout().addWidget(f)
+            self.align_form.set_value("mode", mode)
+        self._update_align_fields()
+
+    def _update_align_fields(self) -> None:
+        self.align_box.setVisible(self.align_delays is not None
+                                  and self.align_form.isVisibleTo(self)
+                                  and self.align_form.value("mode") == "given")
+
+    def reload_alignment(self) -> None:
+        """Read the PTU file again with the chosen detector alignment."""
+        handle = self.ctx.state.ptu
+        if handle is None:
+            return
+        mode = self.align_form.value("mode")
+        delays = {}
+        if self.align_delays is not None:
+            delays = {int(k[1:]): v for k, v in self.align_delays.values().items()}
+        options = {k: v for k, v in self.ctx.load_options.get("ptu", {}).items()
+                   if k not in ("align_detectors", "detector_delays")}
+        options.update(model.alignment_options(mode, delays))
+        self.ctx.load_options["ptu"] = options
+        self.ctx.log.info(f"Detector alignment: {dict(model.ALIGN_MODES)[mode]}; "
+                          f"reloading {handle.name}.")
+        self.ctx.load_file("ptu", handle.path)
 
     def _build_trace_group(self) -> None:
         layout = self.add_group("Time trace", collapsible=True)
@@ -933,6 +1013,7 @@ class PTUTab(BaseTab):
         self.channel_form.setVisible(len(options) > 1)
         self._applied_channels = None
         self.info_label.setText("" if handle is None else model.describe_file(handle))
+        self._fill_alignment(handle)
         self.shift_form.setEnabled(handle is None or handle.reader.has_lifetime)
         self.roi_editor.detach()
         self.roi_editor.set_rois([])

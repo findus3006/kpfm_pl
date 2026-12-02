@@ -45,10 +45,18 @@ class LoadedFile:
         return self.path.stem
 
 
-def load_ptu(path: str | Path, dark_counts: float = 0.0) -> LoadedFile:
-    """Read a ``.ptu`` file (slow for large files: run it in a job)."""
+def load_ptu(path: str | Path, dark_counts: float = 0.0, *, align_detectors: bool = True,
+             detector_delays: dict[int, float] | None = None) -> LoadedFile:
+    """Read a ``.ptu`` file (slow for large files: run it in a job).
+
+    ``align_detectors`` and ``detector_delays`` are passed to ``PTU``: by
+    default the detectors of a file with several are aligned on their
+    rising edges.
+    """
     path = Path(path)
-    return LoadedFile("ptu", path, PTU(path, dark_counts=dark_counts))
+    return LoadedFile("ptu", path, PTU(path, dark_counts=dark_counts,
+                                       align_detectors=align_detectors,
+                                       detector_delays=detector_delays))
 
 
 def load_zurich(path: str | Path) -> LoadedFile:

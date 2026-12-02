@@ -234,9 +234,22 @@ def result_rows(result: G2Result) -> list[tuple[str, str, str]]:
              "Mean coincidences per side peak (photons of different pulses)."),
             ("Laser period", _ns(meta["period"]), "Spacing of the peaks."),
         ]
+    delay = _ns(meta["delay"])
+    if meta.get("delay_from"):
+        delay += f" ({meta['delay_from']})"
     rows += [
-        ("Delay", _ns(meta["delay"]), "Lag of the centre peak (detector and cable delays); "
-                                       "automatic: found from the peak comb."),
+        ("Delay", delay, "Lag of the centre peak (detector and cable delays). Automatic: "
+                         "from the rising edges of the two detectors' decays when the file "
+                         "has lifetimes (about 0 after the detector alignment), otherwise "
+                         "from the peak comb."),
+    ]
+    if meta.get("detector_delays_ns"):
+        shifted = ", ".join(f"{c}: {d:+.3f} ns" for c, d in meta["detector_delays_ns"].items()
+                            if d)
+        rows.append(("Detectors aligned", shifted,
+                     "Delays corrected when the file was loaded (detector alignment of the "
+                     "'PL lifetime' tab)."))
+    rows += [
         ("Window", f"± {_ns(meta['window'])}", "Half-width of the area around each peak."),
         ("Lag bin", _ns(meta["lag_bin"]), "Width of one lag bin."),
         ("Max lag", _ns(meta["max_lag"]), "Largest lag of the correlogram."),

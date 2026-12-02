@@ -104,7 +104,9 @@ lsq = ptu.fit_lifetime(states["on"], n_exp=2, weighting="poisson")  # Poisson le
 free = ptu.fit_lifetime(states["on"], n_exp=2, fit_background=True, prerise=True)  # fitted offset + bins before the rise
 irf = ptu.fit_lifetime(ptu.lifetime_histogram(), n_exp=2, irf=PTU("irf.ptu"))  # IRF reconvolution
 
-# The record format (T3/T2, device) is read from the header. Two detectors:
+# The record format (T3/T2, device) is read from the header. Several detectors are
+# aligned on their rising edges when the file is opened:
+ptu.detector_delays                  # {1: 0.0, 2: 2.89e-09}: delays corrected (s)
 ptu.set_channels(2)                  # analyse detector 2 only (None = all, summed)
 t1, t2 = ptu.photon_times(1), ptu.photon_times(2)   # photon arrival times in s
 g2 = ptu.g2(channels=(1, 2))         # T2/T3: second-order correlation (antibunching)
@@ -247,6 +249,7 @@ Runnable scripts in [`examples/`](examples) use the sample files in
 | Script | What it shows |
 |--------|---------------|
 | [`example_ptu.py`](examples/example_ptu.py) | Time trace with laser markers, thresholding and a two-exponential lifetime fit |
+| [`example_g2.py`](examples/example_g2.py) | Two APDs of a MultiHarp T3 file: detector alignment on opening and the antibunching g2(0) |
 | [`example_flid.py`](examples/example_flid.py) | Draw regions on a time trace and compare their FLIDs (interactive) |
 | [`example_correlate.py`](examples/example_correlate.py) | Align a marker-based `.ptu` with a Zurich `.txt` using `Match` |
 | [`example_correlate_legacy.py`](examples/example_correlate_legacy.py) | The same for a legacy `.ptu` without markers (`laser_pulse=False`) |

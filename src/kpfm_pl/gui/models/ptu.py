@@ -44,6 +44,11 @@ __all__ = [
     "FitResult",
     "apply_lifetime_shift",
     "apply_channels",
+    "ALIGN_MODES",
+    "alignment_options",
+    "alignment_mode",
+    "alignment_text",
+    "delays_text",
     "channel_options",
     "describe_file",
     "trigger_times",
@@ -459,12 +464,69 @@ def channel_options(handle: LoadedFile | None) -> list[tuple[Any, str]]:
     return [("all", f"All detectors ({summed})")] + [(c, f"Detector {c}") for c in channels]
 
 
+#: Choices of the detector alignment (``PTU(align_detectors=, detector_delays=)``).
+ALIGN_MODES = (("auto", "Auto (rising edges)"), ("off", "Off (recorded times)"),
+               ("given", "Given delays"))
+
+
+def alignment_options(mode: str, delays_ns: dict[int, float] | None = None) -> dict[str, Any]:
+    """``load_ptu`` keyword arguments of an alignment mode (delays in ns for ``"given"``)."""
+    if mode == "auto":
+        return {}
+    if mode == "off":
+        return {"align_detectors": False}
+    if mode == "given":
+        return {"detector_delays": {int(c): float(d) * 1e-9
+                                    for c, d in (delays_ns or {}).items()}}
+    raise ValueError(f"Unknown alignment mode {mode!r}.")
+
+
+def alignment_mode(options: dict[str, Any]) -> str:
+    """The alignment mode of ``load_ptu`` keyword arguments (inverse of ``alignment_options``)."""
+    if options.get("detector_delays") is not None:
+        return "given"
+    return "auto" if options.get("align_detectors", True) else "off"
+
+
+def delays_text(delays_ns: dict[int, float]) -> str:
+    """Corrected detector delays as ``"2: +2.890 ns"`` (non-zero ones only)."""
+    return ", ".join(f"{c}: {d:+.3f} ns" for c, d in delays_ns.items() if d) or "none"
+
+
+def alignment_text(handle: LoadedFile) -> str | None:
+    """How the detectors of the file were aligned on load (``None``: one detector)."""
+    ptu = handle.reader
+    if len(ptu.channels) < 2 or getattr(ptu, "is_cw", False):
+        return None
+    delays = getattr(ptu, "detector_delays", {}) or {}
+    errors = getattr(ptu, "detector_delay_errors", {}) or {}
+    how = getattr(ptu, "detector_alignment", None)
+    if how == "given":
+        return "detector delays corrected as given: " + delays_text(
+            {c: d * 1e9 for c, d in delays.items()})
+    if how == "rising edges":
+        ref = ptu.channels[0]
+        items = []
+        for c in ptu.channels[1:]:
+            error = errors.get(c)
+            if delays.get(c):
+                items.append(f"{c}: {delays[c] * 1e9:+.3f} ± {error * 1e9:.3f} ns")
+            elif error is not None and np.isfinite(error):
+                items.append(f"{c}: kept (delay not significant or too uncertain, "
+                             f"± {error * 1e9:.3f} ns)")
+            else:
+                items.append(f"{c}: kept (too few photons)")
+        return f"detectors aligned to detector {ref} on the rising edges: " + ", ".join(items)
+    return "detectors not aligned (recorded times)"
+
+
 def describe_file(handle: LoadedFile) -> str:
     """One line on the record format of a PTU file and what it allows."""
     ptu = handle.reader
     parts = [f"{ptu.device}, {ptu.measurement_mode} mode"]
     if len(ptu.channels) > 1:
         parts.append("detectors " + ", ".join(str(c) for c in ptu.channels))
+        parts.append(alignment_text(handle))
     if ptu.is_cw:
         parts.append("continuous wave")
     elif ptu.measurement_mode == "T2":
@@ -942,6 +1004,8 @@ def fit_summary(fit: dict[str, Any]) -> dict[str, Any]:
         summary["lifetime_shift_ns"] = float(fit["lifetime_shift_ns"])
     if fit.get("channels"):
         summary["channels"] = ", ".join(str(c) for c in fit["channels"])
+    if fit.get("detector_delays_ns"):
+        summary["detector_delays"] = delays_text(fit["detector_delays_ns"])
     return summary
 
 

@@ -185,3 +185,31 @@ def t3_photon_events(ticks, period):
               for d, times in ticks.items() for t in times]
     events.sort(key=lambda event: (event[0], event[3]))
     return events
+
+
+def delayed_decays(rng, *, period=20000, n_pulses=400000, n_photons=80000, tau=4000.0,
+                   rise=4000, irf=60.0, delays=None, background=0.2):
+    """Decays seen by detectors 1 and 2 with a fixed delay each (cables, trigger edges).
+
+    Every photon belongs to a random laser pulse (every ``period`` units)
+    and arrives ``rise + delays[detector]`` units after it, plus a Gaussian
+    jitter of width ``irf`` and an exponential delay ``tau``; a fraction
+    ``background`` is uniform. A photon pushed past the end of the period
+    belongs to the next pulse. Returns sync-sorted T3 events
+    ``(nsync, "photon", detector, dtime)`` and the array of photons
+    ``(absolute time in units, detector)``.
+    """
+    delays = {1: 0, 2: 0} if delays is None else delays
+    detector = rng.integers(1, 3, n_photons)
+    offset = np.array([delays.get(int(d), 0) for d in detector], dtype=float)
+    n_bg = int(background * n_photons)
+    t = (rng.integers(0, n_pulses, n_photons) * period + rise + offset
+         + rng.normal(0.0, irf, n_photons) + rng.exponential(tau, n_photons))
+    t[:n_bg] = rng.uniform(0, n_pulses * period, n_bg)
+    t = np.floor(t).astype(np.int64)
+    inside = t >= 0
+    t, detector = t[inside], detector[inside]
+    order = np.argsort(t, kind="stable")
+    t, detector = t[order], detector[order]
+    events = [(int(x) // period, "photon", int(d), int(x) % period) for x, d in zip(t, detector)]
+    return events, np.column_stack((t, detector))

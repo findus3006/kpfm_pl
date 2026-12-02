@@ -16,7 +16,7 @@ from __future__ import annotations
 import struct
 import time as _time
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +39,7 @@ from .utils import (
     photon_correlation,
     prerise_mask,
     pulsed_g2_zero,
+    rising_edge_position,
     trigger_points,
 )
 
@@ -79,6 +80,18 @@ RECORD_TYPES: dict[int, tuple[str, str, int, str]] = {
 _DEFAULT_RECORD_TYPE = 0x00010303
 #: Where ``set_lifetime_shift("auto")`` puts the histogram peak (ns after zero).
 AUTO_SHIFT_MARGIN_NS = 5.0
+
+# Detector alignment on load (``PTU(align_detectors=True)``), see
+# ``utils.rising_edge_position``: smoothing widths in seconds (at most 1/40
+# and 1/200 of the laser period), photon subsets for the uncertainty, the
+# largest uncertainty that is still applied, and how many uncertainties a
+# delay must exceed to be applied.
+ALIGN_COARSE_S = 1e-9
+ALIGN_FINE_S = 200e-12
+_ALIGN_SUBSETS = 8
+ALIGN_MAX_ERROR_S = 0.25e-9
+ALIGN_SIGNIFICANCE = 3.0
+_ALIGN_MIN_PHOTONS = 1000
 
 # Tag type identifiers from the PTU specification.
 _TAG_TYPES = {
@@ -293,6 +306,45 @@ def _decode_records(raw: np.ndarray, mode: str, layout: str, version: int,
     }
 
 
+def _fold_shift(pulse: np.ndarray, micro: np.ndarray, shift: np.ndarray,
+                period: float) -> tuple[np.ndarray, np.ndarray]:
+    """Move photons ``shift`` native units earlier, folded into one laser period.
+
+    ``pulse`` is the laser pulse number and ``micro`` the delay after the
+    pulse in native units; a photon that leaves ``[0, period)`` moves to the
+    neighbouring pulse. Photons with ``shift == 0`` are returned unchanged
+    (also those past the period). Pulse numbers stay non-negative: a photon
+    of the first pulse that would move before it keeps pulse 0.
+    """
+    pulse = np.array(pulse, dtype=np.int64)
+    out = np.array(micro, dtype=float)
+    moved = shift != 0
+    value = out[moved] - shift[moved]
+    under, over = value < 0, value >= period
+    value[under] += period
+    value[over] -= period
+    out[moved] = value
+    pulse[moved] = np.maximum(pulse[moved] - under + over, 0)
+    return pulse, np.floor(out).astype(np.int64)
+
+
+def _check_delays(delays: Mapping[int, float] | None) -> dict[int, float] | None:
+    """Validate ``detector_delays``: ``{detector: finite delay in s}`` or ``None``."""
+    if delays is None:
+        return None
+    if not isinstance(delays, Mapping):
+        raise ValueError("detector_delays must be a {detector: delay in s} dict or None.")
+    out: dict[int, float] = {}
+    for key, value in delays.items():
+        if isinstance(key, (bool, np.bool_)) or not isinstance(key, (int, np.integer)):
+            raise ValueError("detector_delays keys must be detector numbers (integers).")
+        value = float(value)
+        if not np.isfinite(value):
+            raise ValueError("detector_delays values must be finite delays in seconds.")
+        out[int(key)] = value
+    return out
+
+
 def _auto_binning(units_per_period: float) -> int:
     """Smallest power of two that leaves at most :data:`MAX_LIFETIME_BINS` lifetime bins."""
     binning = 1
@@ -447,7 +499,10 @@ class PTU:
       error (:attr:`has_lifetime` is ``False``).
 
     Detectors are numbered from 1 (:attr:`channels`); by default the photons
-    of all detectors are used together, see :meth:`set_channels`.
+    of all detectors are used together, see :meth:`set_channels`. Files with
+    several detectors and a laser period are aligned on load: every detector
+    is shifted onto detector 1 by the delay between the rising edges of their
+    decays (``align_detectors``, :attr:`detector_delays`).
 
     Parameters
     ----------
@@ -475,6 +530,26 @@ class PTU:
         T2 files with recorded laser pulses: number of laser pulses per
         recorded sync event. ``None`` (default) derives it from the sync
         rate in the header (1 if every pulse was recorded).
+    align_detectors :
+        ``True`` (default): measure how much later each detector sees the
+        rising edge of the decay than the lowest-numbered one (the
+        reference, usually detector 1) and move its photons that much
+        earlier, at the native timing resolution and before the lifetime
+        bins are formed. Applies to the lifetimes and to the arrival times
+        (:meth:`photon_times`, so :meth:`g2` is centred at zero). Needs a
+        laser period whose lifetime window covers it (T3 files, T2 files
+        with a laser sync) and assumes the detectors see the same decay
+        (beam splitter). A delay is applied only if it exceeds
+        :data:`ALIGN_SIGNIFICANCE` times its uncertainty, and not at all
+        (with a warning) if the uncertainty exceeds
+        :data:`ALIGN_MAX_ERROR_S`. ``False`` keeps the recorded times.
+    detector_delays :
+        Delays in seconds to correct instead of measuring them, as
+        ``{detector: delay}`` (a positive delay: the detector is late, its
+        photons are moved earlier). Detectors not listed keep their times;
+        detectors without photons are ignored. Overrides
+        ``align_detectors``; also works for T2 files without a laser sync
+        (time tags only).
     """
 
     #: Requested and applied lifetime shift, see :meth:`set_lifetime_shift`.
@@ -500,6 +575,13 @@ class PTU:
     sync_divider: int = 1
     #: Sync events recorded in a T2 file.
     sync_events: int = 0
+    #: Delay in seconds corrected for each detector on load (0.0: unchanged),
+    #: see ``align_detectors`` and ``detector_delays``.
+    detector_delays: dict[int, float]
+    #: Uncertainty in seconds of each measured delay (``align_detectors``).
+    detector_delay_errors: dict[int, float]
+    #: How the delays were obtained: ``"rising edges"``, ``"given"`` or ``None``.
+    detector_alignment: str | None = None
     # Seconds per unit of ``events[:, 0]`` and of the marker counts; ``None``
     # means the laser period ``rep_time`` (T3 files).
     _sync_unit: float | None = None
@@ -513,7 +595,9 @@ class PTU:
                  lifetime_shift: float | str | None = None, *,
                  channels: int | Sequence[int] | None = None,
                  lifetime_binning: int | None = None,
-                 sync_divider: int | None = None) -> None:
+                 sync_divider: int | None = None,
+                 align_detectors: bool = True,
+                 detector_delays: Mapping[int, float] | None = None) -> None:
         self.filepath = Path(filepath)
         self.dark_counts = float(dark_counts)
         self._tags: dict[str, Any] = {}
@@ -524,6 +608,9 @@ class PTU:
         self._all_raw_dtime = self._raw_dtime
         self._all_channel = np.empty(0, dtype=np.uint8)
         self._tt_cache: dict[str, Any] = {}
+        self.detector_delays = {}
+        self.detector_delay_errors = {}
+        self._align_request = (bool(align_detectors), _check_delays(detector_delays))
         for name, value in (("lifetime_binning", lifetime_binning),
                             ("sync_divider", sync_divider)):
             if value is not None and (isinstance(value, (bool, np.bool_))
@@ -786,11 +873,20 @@ class PTU:
         self.resolution = native * binning
         limit = (0x1000 if layout == "picoharp" else 0x8000)
         self._set_lifetime_axis(min(int(rep_time / self.resolution) + 1, limit))
+        # Photons past the lifetime window are left out (before the alignment,
+        # so it does not change which photons are kept).
+        keep = dtime // binning < self.n_lt_bins
+        truesync, dtime, channel = truesync[keep], dtime[keep], channel[keep]
+        # Detector alignment at the native resolution, before the binning.
+        periodic = int(np.ceil(rep_time / self.resolution - 1e-6)) <= self.n_lt_bins
+        shift, align_note = self._detector_shifts(channel, dtime, rep_time / native,
+                                                  native, periodic)
+        if shift is not None:
+            truesync, dtime = _fold_shift(truesync, dtime, shift, rep_time / native)
         if binning > 1:
             dtime = dtime // binning
-        keep = dtime < self.n_lt_bins
-        truesync, dtime = truesync[keep], dtime[keep]
-        self._all_channel = channel[keep]
+        dtime = np.minimum(dtime, self.n_lt_bins - 1)
+        self._all_channel = channel
         self._all_events = np.column_stack(
             (truesync.astype(float), dtime.astype(float), truesync * rep_time))
         self._all_raw_dtime = self._all_events[:, 1].copy()
@@ -798,7 +894,7 @@ class PTU:
         if layout != "picoharp" or binning > 1:
             note += (f" {self.device} T3, {self.n_lt_bins} lifetime bins of "
                      f"{self.resolution * 1e12:.4g} ps.")
-        return note
+        return note + align_note
 
     def _finish_t2(self, channel: np.ndarray, timetag: np.ndarray, delay: np.ndarray, *,
                    first_sync: int | None, last_sync: int | None, sync_diffs: np.ndarray,
@@ -839,11 +935,16 @@ class PTU:
             self.rep_time = self.coarse_rep_time = float("inf")
             self.resolution = tick
             self._set_lifetime_axis(1)
+            # Only given delays can be corrected: there is no decay to measure.
+            shift, align_note = self._detector_shifts(channel, None, None, tick, False)
+            if shift is not None:
+                timetag = np.maximum(timetag - shift, 0)
+                time_s = timetag * tick
             self._all_events = np.column_stack(
                 (timetag.astype(float), np.zeros(timetag.size), time_s))
             self._all_raw_dtime = self._all_events[:, 1].copy()
             return (f"{note} {self.device} T2 without laser sync: time traces only, "
-                    "no lifetimes.")
+                    f"no lifetimes.{align_note}")
 
         if sync_divider is None:
             # The header sync rate is that of the laser; a divider shows as a
@@ -874,6 +975,13 @@ class PTU:
         if early.any():
             delay = delay.copy()
             delay[early] = timetag[early] - first_sync
+        # Detector alignment in time-tag units, before the binning.
+        shift, align_note = self._detector_shifts(
+            channel, np.mod(delay.astype(float), period), period, tick, True)
+        if shift is not None:
+            delay = delay - shift
+            timetag = np.maximum(timetag - shift, 0)
+            time_s = timetag * tick
         micro = np.mod(delay.astype(float), period)
         dtime = np.minimum(np.floor(micro / binning), self.n_lt_bins - 1)
         # The pulse number on an ideal grid: times a period it is the arrival
@@ -884,7 +992,166 @@ class PTU:
         divided = f", sync divider {divider}" if divider > 1 else ""
         return (f"{note} {self.device} T2 with laser sync: period "
                 f"{self.rep_time * 1e9:.6g} ns{divided}, {self.n_lt_bins} lifetime bins of "
-                f"{self.resolution * 1e12:.4g} ps.")
+                f"{self.resolution * 1e12:.4g} ps.{align_note}")
+
+    def _detector_shifts(self, channel: np.ndarray, micro: np.ndarray | None,
+                         period_units: float | None, unit: float,
+                         periodic: bool) -> tuple[np.ndarray | None, str]:
+        """Delay correction of every photon in native units, from ``align_detectors``.
+
+        ``micro`` is each photon's delay after its laser pulse in native
+        units (``unit`` seconds), ``period_units`` the laser period in those
+        units; ``micro`` is ``None`` without a laser period. Stores
+        :attr:`detector_delays` (as applied, rounded to whole units),
+        :attr:`detector_delay_errors` and :attr:`detector_alignment`, and
+        returns ``(shift, note)``: the shift of every photon (``None`` if
+        nothing moves) and a note for the load message.
+        """
+        align, given = self._align_request
+        present = [int(c) for c in np.unique(channel)]
+        self.detector_delays = {c: 0.0 for c in present}
+        self.detector_delay_errors = {}
+        self.detector_alignment = None
+        if given is not None:
+            if micro is not None and not periodic:
+                warnings.warn(
+                    f"{self.filepath.stem}: detector_delays not applied: the lifetime "
+                    "window is shorter than one laser period, so the delays cannot be "
+                    "folded into it.", RuntimeWarning, stacklevel=5)
+                return None, " Detector delays not applied (window shorter than the period)."
+            delays = {c: given.get(c, 0.0) for c in present}
+            self.detector_alignment = "given"
+            status: dict[int, str] = {}
+        elif align and len(present) > 1 and micro is not None:
+            if not periodic:
+                return None, (" Detectors not aligned: the lifetime window is shorter "
+                              "than one laser period.")
+            delays, status = self._measure_detector_delays(channel, micro, period_units,
+                                                           unit, present)
+            self.detector_alignment = "rising edges"
+        else:
+            return None, ""
+        units = {c: int(round(delays[c] / unit)) for c in present}
+        self.detector_delays = {c: units[c] * unit for c in present}
+        shift = np.zeros(channel.size, dtype=np.int64)
+        for c, k in units.items():
+            if k:
+                shift[channel == c] = k
+        if self.detector_alignment == "given":
+            listed = ", ".join(f"{c}: {self.detector_delays[c] * 1e9:+.3f} ns"
+                               for c in present if c in given)
+            note = f" Detector delays corrected as given: {listed or 'none'}."
+        else:
+            note = (f" Detectors aligned to detector {present[0]} on the rising edges: "
+                    + ", ".join(f"{c}: {status[c]}" for c in present[1:]) + ".")
+        return (shift if shift.any() else None), note
+
+    def _measure_detector_delays(self, channel: np.ndarray, micro: np.ndarray,
+                                 period_units: float, unit: float, present: list[int]
+                                 ) -> tuple[dict[int, float], dict[int, str]]:
+        """Delay of each detector's rising edge after the reference (first) detector's.
+
+        Returns ``(delays, status)``: the delay in s to correct (0 for the
+        reference and for delays that are kept, see ``align_detectors``) and
+        a short text per detector for the load message. The uncertainty of
+        every measured delay (spread over interleaved photon subsets) goes to
+        :attr:`detector_delay_errors`.
+        """
+        n_bins = int(np.ceil(period_units - 1e-9))
+        period_s = period_units * unit
+        coarse = max(min(ALIGN_COARSE_S, period_s / 40) / unit, 2.0)
+        fine = max(min(ALIGN_FINE_S, period_s / 200) / unit, 1.0)
+        bins = np.minimum(np.floor(np.mod(micro, period_units)).astype(np.int64), n_bins - 1)
+        k = _ALIGN_SUBSETS
+
+        def edges(c: int) -> tuple[float, np.ndarray, int]:
+            idx = np.flatnonzero(channel == c)
+            if idx.size < _ALIGN_MIN_PHOTONS:
+                return float("nan"), np.full(k, np.nan), idx.size
+            b = bins[idx]
+            whole = np.bincount(b, minlength=n_bins)
+            parts = np.bincount((np.arange(idx.size) % k) * n_bins + b,
+                                minlength=k * n_bins).reshape(k, n_bins)
+            return (rising_edge_position(whole, coarse, fine),
+                    np.array([rising_edge_position(h, coarse, fine) for h in parts]),
+                    idx.size)
+
+        def wrapped(x):
+            return (x + period_units / 2) % period_units - period_units / 2
+
+        ref = present[0]
+        ref_edge, ref_parts, ref_n = edges(ref)
+        delays = {ref: 0.0}
+        status: dict[int, str] = {}
+        self.detector_delay_errors = {ref: 0.0}
+        for c in present[1:]:
+            edge, parts, n = edges(c)
+            delay = float(wrapped(edge - ref_edge) * unit)
+            spread = wrapped(parts - ref_parts) * unit
+            error = (float(np.std(spread, ddof=1) / np.sqrt(k))
+                     if np.all(np.isfinite(spread)) else float("inf"))
+            self.detector_delay_errors[c] = error
+            delays[c] = 0.0
+            if min(n, ref_n) < _ALIGN_MIN_PHOTONS or not np.isfinite(delay):
+                reason = (f"fewer than {_ALIGN_MIN_PHOTONS} photons"
+                          if min(n, ref_n) < _ALIGN_MIN_PHOTONS else "no rising edge found")
+                status[c] = f"not aligned ({reason})"
+                if min(n, ref_n) >= _ALIGN_MIN_PHOTONS:
+                    # Few photons (e.g. a dark input) only get the note.
+                    warnings.warn(f"{self.filepath.stem}: detector {c} not aligned to "
+                                  f"detector {ref}: {reason}. Pass detector_delays= to set "
+                                  "the delay.", RuntimeWarning, stacklevel=6)
+            elif error > ALIGN_MAX_ERROR_S:
+                status[c] = (f"{delay * 1e9:+.3f} ± {error * 1e9:.3f} ns, "
+                             "not aligned (too uncertain)")
+                warnings.warn(f"{self.filepath.stem}: the delay of detector {c} after "
+                              f"detector {ref} ({delay * 1e9:+.3f} ± {error * 1e9:.3f} ns) is "
+                              "too uncertain; the detector is not aligned. Pass "
+                              "detector_delays= to set it.", RuntimeWarning, stacklevel=6)
+            elif abs(delay) < ALIGN_SIGNIFICANCE * error:
+                status[c] = (f"{delay * 1e9:+.3f} ± {error * 1e9:.3f} ns, "
+                             "not significant, kept")
+            else:
+                delays[c] = delay
+                status[c] = f"{delay * 1e9:+.3f} ± {error * 1e9:.3f} ns"
+        return delays, status
+
+    def _decay_delay(self, a: int, b: int) -> float | None:
+        """Delay in s of detector ``b``'s rising edge after ``a``'s, from the decays.
+
+        Uses the lifetime histograms of all photons of the two detectors
+        (as loaded, i.e. after the detector alignment). ``None`` if the
+        lifetime window does not cover the period, a detector has too few
+        photons or no rising edge is found.
+        """
+        n = self.n_lt_bins
+        period_units = self.rep_time / self.resolution
+        if not np.isfinite(period_units) or int(np.ceil(period_units - 1e-6)) > n:
+            return None
+        coarse = max(min(ALIGN_COARSE_S, self.rep_time / 40) / self.resolution, 2.0)
+        fine = max(min(ALIGN_FINE_S, self.rep_time / 200) / self.resolution, 1.0)
+        positions = []
+        for channel in (a, b):
+            dtime = self._all_raw_dtime[self._all_channel == channel].astype(np.int64)
+            if dtime.size < _ALIGN_MIN_PHOTONS:
+                return None
+            hist = np.bincount(np.minimum(dtime, n - 1), minlength=n)
+            try:
+                positions.append(rising_edge_position(hist, coarse, fine))
+            except ValueError:
+                return None
+        diff = positions[1] - positions[0]
+        if not np.isfinite(diff):
+            return None
+        return float(((diff + period_units / 2) % period_units - period_units / 2)
+                     * self.resolution)
+
+    def _alignment_report(self) -> dict[str, Any]:
+        """``{"detector_delays_ns": {...}}`` when detector delays were corrected, else empty."""
+        delays = getattr(self, "detector_delays", None) or {}
+        if not any(delays.values()):
+            return {}
+        return {"detector_delays_ns": {c: d * 1e9 for c, d in delays.items()}}
 
     # ------------------------------------------------------------------ public
     @property
@@ -974,7 +1241,8 @@ class PTU:
         ndarray
             T2 files: the time tags (unit :attr:`timetag_resolution`). T3
             files: laser pulse number times the laser period plus the delay
-            after the pulse (to the lifetime resolution).
+            after the pulse (to the lifetime resolution). Both include the
+            detector alignment of the load (:attr:`detector_delays`).
         """
         self._require_pulsed()
         if self.measurement_mode == "T2":
@@ -1086,7 +1354,10 @@ class PTU:
             the ``g2(0)`` of continuous excitation is computed (see below).
         delay :
             Lag of the centre peak in s (detector and cable delays). ``None``:
-            found from the peak comb with a period, 0 without one.
+            with a period, from the rising edges of the two detectors' decays
+            when the file has lifetimes (about 0 after the detector
+            alignment of the load), otherwise from the peak comb; 0 without
+            a period. ``meta["delay_from"]`` says which.
         window :
             Half-width in s of the area around each peak (pulsed; default half
             a period) or around ``delay`` (continuous; default half a lag
@@ -1171,8 +1442,17 @@ class PTU:
 
         result: dict[str, Any]
         if period is not None:
+            delay_from = "given" if delay is not None else "peak comb"
+            if delay is None and self.has_lifetime:
+                # The rising edges of the two decays give the delay far more
+                # precisely than the coincidence comb (all photons instead of
+                # pairs); after the detector alignment it is about zero.
+                delay = self._decay_delay(pair[0], pair[1])
+                if delay is not None:
+                    delay_from = "decay histograms"
             result = pulsed_g2_zero(lags, coincidences, period, delay=delay, window=window)
             result["method"] = "pulsed"
+            result["delay_from"] = delay_from
         else:
             centre = 0.0 if delay is None else float(delay)
             half = width * tick / 2.0 if window is None else float(window)
@@ -1191,7 +1471,7 @@ class PTU:
                 "channels": pair, "photons": {pair[0]: n_a, pair[1]: n_b},
                 "rates": {pair[0]: n_a / duration, pair[1]: n_b / duration},
                 "duration": duration, "selected_bins": int(selected.sum()),
-                "roi": bounds, "bintime": float(bintime)}
+                "roi": bounds, "bintime": float(bintime), **self._alignment_report()}
         print(f"{self.filepath.stem}: g2 of detectors {pair[0]} and {pair[1]} from "
               f"{n_a} + {n_b} photons in {duration:.4g} s: g2(0) = {result['g2_0']:.3f} "
               f"± {result['g2_0_err']:.3f} ({result['method']}).")
@@ -1346,10 +1626,11 @@ class PTU:
                 "seam_points": int(np.count_nonzero(seam))}
 
     def _channel_report(self) -> dict[str, Any]:
-        """``{"channels": [...]}`` when detectors were selected, else empty."""
-        if self.selected_channels is None:
-            return {}
-        return {"channels": list(self.selected_channels)}
+        """Detector selection (``channels``) and corrected delays, where they apply."""
+        out = self._alignment_report()
+        if self.selected_channels is not None:
+            out["channels"] = list(self.selected_channels)
+        return out
 
     def _prerise_bins(self, t_ns: np.ndarray, window: np.ndarray, gap: float,
                       seam: np.ndarray | None = None) -> np.ndarray:
@@ -1472,6 +1753,7 @@ class PTU:
         }
         if self.selected_channels is not None:
             meta["channels"] = list(self.selected_channels)
+        meta.update(self._alignment_report())
 
         if not laser_pulse:
             nz = np.nonzero(trace)[0]
@@ -1540,6 +1822,7 @@ class PTU:
             meta["lifetime_shift_ns"] = self.lifetime_shift_ns
         if self.selected_channels is not None:
             meta["channels"] = list(self.selected_channels)
+        meta.update(self._alignment_report())
         if bintime is not None:
             meta.update({
                 "bintime": float(bintime),
@@ -1929,6 +2212,7 @@ class PTU:
                 "count_check": sel["count_check"]}
         if self.selected_channels is not None:
             meta["channels"] = list(self.selected_channels)
+        meta.update(self._alignment_report())
         return meta
 
     def lifetime_trace(self, roi: dict[str, float] | None = None, *,
