@@ -554,3 +554,20 @@ def test_seam_bins_tickbox_marks_and_keeps_the_bins(window, qtbot, tab):
     labels = tab.hist_plot.figure.axes[0].get_legend_handles_labels()[1]
     assert not any(label.startswith("Seam bins") for label in labels)
 
+
+
+MULTIHARP = DATA_DIR / "T3 Multiharp 150" / "LiveViewer_Multiharp_test_20261202-163733_120s_000.ptu"
+
+
+@pytest.mark.skipif(not MULTIHARP.exists(), reason="MultiHarp test file missing")
+def test_irf_is_loaded_with_the_sample_alignment(window, qtbot, tab):
+    window.ctx.load_options["ptu"] = {"align_detectors": False}
+    tab.load_irf(MULTIHARP, use=False)
+    _wait(window, qtbot, lambda: tab.irf is not None, timeout=120000)
+    assert tab.irf.reader.detector_alignment is None
+    assert "IRF detectors not aligned" in tab.irf_label.text()
+    window.ctx.load_options["ptu"] = {}
+    tab.load_irf(MULTIHARP, use=False)
+    _wait(window, qtbot, lambda: tab.irf.reader.detector_alignment is not None, timeout=120000)
+    assert "aligned to detector 1" in tab.irf_label.text()
+    tab.clear_irf()

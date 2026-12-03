@@ -215,6 +215,17 @@ laser light shaped like the IRF. The table adds *IRF shift δ*, *IRF FWHM*
 [ptu.md](ptu.md#fitting-with-a-measured-irf-reconvolution) and
 [irf_reconvolution.md](irf_reconvolution.md).
 
+With several detectors the IRF follows the *Detector* selection of the
+sample: one detector uses that detector's IRF, all detectors use their IRFs
+weighted by each detector's share of the sample's photons (table row *IRF
+detectors (weights)*). The IRF file is opened with the same *Align
+detectors* setting as the sample and opened again by *Reload with this
+alignment*; the line under *Choose IRF file…* says how its detectors were
+aligned. If the detectors are lined up differently in the two files, the
+log shows a warning (see
+[ptu.md](ptu.md#several-detectors-and-the-irf)); with delays corrected in
+hardware, set *Align detectors* to *Off*.
+
 **Advanced fit settings…** (shared by the lifetime fit, the lifetime trace
 and the FLIDs; the line under the button summarises them):
 

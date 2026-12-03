@@ -29,6 +29,7 @@ from .fitting import (
     MLEFallbackWarning,
     MultiExpFit,
     mean_lifetime,
+    _irf_floor,
     poisson_chi_squared,
     prepare_irf,
 )
@@ -92,6 +93,11 @@ _ALIGN_SUBSETS = 8
 ALIGN_MAX_ERROR_S = 0.25e-9
 ALIGN_SIGNIFICANCE = 3.0
 _ALIGN_MIN_PHOTONS = 1000
+#: Largest difference (s) between the detector delays of an IRF file and of
+#: the sample that passes without a warning when the IRF of several detectors
+#: is combined (about a third of a SPAD IRF; a smaller mismatch widens the
+#: combined IRF by a few percent at most).
+IRF_ALIGN_TOLERANCE_S = 0.15e-9
 
 # Tag type identifiers from the PTU specification.
 _TAG_TYPES = {
@@ -2335,6 +2341,7 @@ class PTU:
                   "mean_lifetime": mean_lifetime,
                   "decay_correction": bool(decay_correction),
                   "reconvolution": irf is not None, "irf_shift_ns": irf_shift,
+                  "irf_detectors": None if irf is None else self.irf_weights(irf),
                   "prerise": tail_prerise,
                   "prerise_gap_ns": float(prerise_gap) if tail_prerise else None,
                   "background_rate": background_rate,
@@ -2851,10 +2858,27 @@ class PTU:
     def irf_histogram(self, irf: PTU | Signal | np.ndarray) -> np.ndarray:
         """Lifetime histogram of an IRF on this file's lifetime bins (validated).
 
-        ``irf`` is a :class:`PTU` of the recorded IRF (all its photons are
-        used), its lifetime histogram (:class:`Signal`) or an array. A
-        :class:`PTU` must have the same TCSPC resolution and laser period;
-        every input must have :attr:`n_lt_bins` entries.
+        ``irf`` is a :class:`PTU` of the recorded IRF, its lifetime histogram
+        (:class:`Signal`) or an array. A :class:`PTU` must have the same TCSPC
+        resolution and laser period, and the IRF is built from the same
+        detectors as the photons analysed here (:meth:`set_channels`; the
+        detector selection of the IRF file itself does not matter):
+
+        * one detector: the IRF of that detector;
+        * several detectors (summed decay): the IRF of each detector, scaled so
+          that its share of the IRF equals that detector's share of the photons
+          of this file (whole file), and summed. Because the convolution is
+          linear, fitting the summed decay with this IRF is the same as
+          convolving each detector's decay with its own IRF and adding them.
+          The total net IRF counts are kept, so the result is still a count
+          histogram. A warning is given when the detectors are aligned
+          differently in the IRF file and in this file
+          (:data:`IRF_ALIGN_TOLERANCE_S`).
+
+        A :class:`Signal` or array is used as it is; pass
+        ``irf.lifetime_histogram()`` to use an IRF file's own detector
+        selection without weighting. Every input must have :attr:`n_lt_bins`
+        entries.
         """
         self._require_lifetime()
         if isinstance(irf, PTU):
@@ -2868,8 +2892,7 @@ class PTU:
                 raise ValueError(
                     f"IRF {name}: laser period {irf.rep_time * 1e9:.4g} ns differs from "
                     f"{self.rep_time * 1e9:.4g} ns of {self.filepath.name}.")
-            counts = np.bincount(irf.events[:, 1].astype(int),
-                                 minlength=irf.n_lt_bins)[:irf.n_lt_bins]
+            counts = self._irf_from_file(irf)
         elif isinstance(irf, Signal):
             counts = irf.y
         else:
@@ -2879,6 +2902,116 @@ class PTU:
             raise ValueError(f"The IRF histogram has {counts.size} bins; "
                              f"{self.filepath.name} has {self.n_lt_bins} lifetime bins.")
         return counts
+
+    def _detectors_in_use(self) -> tuple[int, ...]:
+        """Detectors whose photons are analysed (the selection, else all)."""
+        if self.selected_channels is not None:
+            return tuple(self.selected_channels)
+        return tuple(int(c) for c in self.channels)
+
+    def irf_weights(self, irf: PTU | Signal | np.ndarray) -> dict[int, float] | None:
+        """Share of each detector in the IRF that :meth:`irf_histogram` builds.
+
+        For an IRF file (:class:`PTU`): ``{detector: share}`` of the detectors
+        analysed here, from their photon counts in this whole file (the split
+        between the detectors is set by the optics, so it is the same in every
+        ROI or state). ``None`` for an IRF given as a histogram or array.
+        """
+        if not isinstance(irf, PTU):
+            return None
+        detectors = self._detectors_in_use()
+        counts = np.array([np.count_nonzero(self._all_channel == c) for c in detectors],
+                          dtype=float)
+        total = float(counts.sum())
+        if total <= 0:
+            counts, total = np.ones(len(detectors)), float(len(detectors))
+        return {c: float(n / total) for c, n in zip(detectors, counts)}
+
+    def _irf_from_file(self, irf: PTU) -> np.ndarray:
+        """IRF histogram of an IRF file for the detectors analysed here, see :meth:`irf_histogram`."""
+        detectors = self._detectors_in_use()
+        missing = [c for c in detectors if c not in irf.channels]
+        if missing:
+            raise ValueError(
+                f"IRF {irf.filepath.name} has no photons on detector(s) {missing}, which "
+                f"{self.filepath.name} uses. Record the IRF with the same detectors, or pass "
+                "a histogram (e.g. irf.lifetime_histogram()) to use it as it is.")
+        n = irf.n_lt_bins
+        raw = irf._all_raw_dtime.astype(np.int64)
+        # The IRF file's own lifetime shift applies, as to its lifetime histogram.
+        wrap = int(np.ceil(irf.rep_time / irf.resolution - 1e-6))
+        shift_bins = int(round(irf.lifetime_shift_ns * 1e-9 / irf.resolution))
+        if shift_bins:
+            raw = (raw - shift_bins) % wrap
+        hists = {c: np.bincount(raw[irf._all_channel == c], minlength=n)[:n].astype(float)
+                 for c in detectors}
+        if len(detectors) == 1:
+            return hists[detectors[0]]
+        self._check_irf_alignment(irf, detectors)
+        weights = self.irf_weights(irf)
+        m = min(wrap, n)
+        net = {}
+        for c, hist in hists.items():
+            net[c] = float(hist[:m].sum() - _irf_floor(hist[:m]) * m)
+            if not np.isfinite(net[c]) or net[c] <= 0:
+                raise ValueError(f"IRF {irf.filepath.name}: detector {c} has no counts above "
+                                 "its background.")
+        total = sum(net.values())
+        return sum(weights[c] * total / net[c] * hists[c] for c in detectors)
+
+    def _input_settings(self, channel: int) -> dict[str, Any]:
+        """Header settings of a detector input (offset, trigger); empty if not recorded."""
+        suffix = f"({channel - 1})"
+        return {k[:-len(suffix)]: v for k, v in self._tags.items()
+                if k.startswith("HWInpChan_") and k.endswith(suffix)
+                and not k.startswith(("HWInpChan_Name", "HWInpChan_Enabled"))}
+
+    def _check_irf_alignment(self, irf: PTU, detectors: Sequence[int]) -> None:
+        """Warn when the detectors are aligned differently in ``irf`` and in this file.
+
+        With the same input settings in both headers (offsets, trigger edge and
+        level) the cable and detector delays are the same, so both files need
+        the same software correction (:attr:`detector_delays`). The rising
+        edges cannot decide this: a wider IRF moves the half height of a
+        sharp IRF and of a decay by different amounts. Without known equal
+        settings the delays between the rising edges, as loaded, are compared.
+        """
+        ref = detectors[0]
+        own = getattr(self, "detector_delays", None) or {}
+        other = getattr(irf, "detector_delays", None) or {}
+        for c in detectors[1:]:
+            same_inputs = all(self._input_settings(d)
+                              and self._input_settings(d) == irf._input_settings(d)
+                              for d in (ref, c))
+            if same_inputs:
+                here = own.get(c, 0.0) - own.get(ref, 0.0)
+                in_irf = other.get(c, 0.0) - other.get(ref, 0.0)
+                if abs(in_irf - here) > IRF_ALIGN_TOLERANCE_S:
+                    warnings.warn(
+                        f"{self.filepath.stem}: detector {c} was shifted by {in_irf * 1e9:+.3f} "
+                        f"ns relative to detector {ref} in the IRF {irf.filepath.name} but by "
+                        f"{here * 1e9:+.3f} ns in this file, although both were recorded with "
+                        "the same input settings, so the combined IRF does not match the "
+                        "summed decay. This happens when the detectors' IRFs differ in width "
+                        "(the rising edge of a sharp IRF and of a decay move differently). "
+                        "Open both files with the same delays: align_detectors=False (delays "
+                        "corrected in hardware), or this file with "
+                        "detector_delays=irf.detector_delays.",
+                        stacklevel=2)
+                continue
+            in_irf = irf._decay_delay(ref, c)
+            if in_irf is None:
+                continue
+            here = self._decay_delay(ref, c)
+            here = 0.0 if here is None else here
+            if abs(in_irf - here) > IRF_ALIGN_TOLERANCE_S:
+                warnings.warn(
+                    f"{self.filepath.stem}: detector {c} is {in_irf * 1e9:+.3f} ns from detector "
+                    f"{ref} in the IRF {irf.filepath.name} but {here * 1e9:+.3f} ns in this "
+                    "file, so the combined IRF does not match the summed decay. Open both "
+                    "files with the same detector alignment (align_detectors / "
+                    "detector_delays) and record them with the same hardware offsets.",
+                    stacklevel=2)
 
     def _period_grid(self) -> int:
         """Number of lifetime bins of one laser period (the window must cover it)."""
@@ -2934,6 +3067,7 @@ class PTU:
                     **self._channel_report()})
         if isinstance(irf, PTU):
             out["irf_source"] = str(irf.filepath)
+            out["irf_detectors"] = self.irf_weights(irf)
         return out
 
     # -------------------------------------------------------------- triggers

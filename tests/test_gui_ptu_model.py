@@ -520,6 +520,32 @@ def test_irf_trace_kwargs_come_from_the_last_irf_fit(handle, irf_handle):
     assert signal.meta["reconvolution"] and signal.meta["irf_shift_ns"] == kwargs["irf_shift"]
 
 
+MULTIHARP = DATA_DIR / "T3 Multiharp 150" / "LiveViewer_Multiharp_test_20261202-163733_120s_000.ptu"
+
+
+def test_irf_detectors_text():
+    assert model.irf_detectors_text(None) is None
+    assert model.irf_detectors_text({2: 1.0}) == "detector 2"
+    assert model.irf_detectors_text({1: 0.426, 2: 0.574}) == "1: 43 %, 2: 57 %"
+
+
+@pytest.mark.skipif(not MULTIHARP.exists(), reason="MultiHarp test file missing")
+def test_irf_of_two_detectors_follows_the_sample_alignment_and_selection():
+    # only the alignment of the sample's load options applies to the IRF
+    irf = model.load_irf(MULTIHARP, {"align_detectors": False, "dark_counts": 5.0})
+    assert irf.reader.detector_alignment is None and irf.reader.dark_counts == 0.0
+    sample = load_ptu(MULTIHARP, align_detectors=False)
+    params, states = model.TraceParams(bintime=1.0), model.StateParams()
+    irf_params = model.IRFParams(use=True)
+    result = model.compute_fit(sample, params, model.FitParams(n_exp=1), states,
+                               irf=irf, irf_params=irf_params)
+    assert model.fit_summary(result.fit)["irf_detectors"] == "1: 42 %, 2: 58 %"
+    model.apply_channels(sample, [2])
+    result = model.compute_fit(sample, params, model.FitParams(n_exp=1), states,
+                               irf=irf, irf_params=irf_params)
+    assert model.fit_summary(result.fit)["irf_detectors"] == "detector 2"
+
+
 # ------------------------------- fitted background and bins before the rise
 def test_fit_window_kwargs_only_carry_prerise_when_switched_on():
     assert "prerise" not in model.FitParams().window_kwargs()

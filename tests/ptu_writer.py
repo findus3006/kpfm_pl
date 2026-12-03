@@ -21,15 +21,20 @@ T3_WRAP = {"picoharp": 65536, "generic": 1024}
 
 
 # ------------------------------------------------------------------ encoders
-def _tag(name: str, typ: str, value: bytes = b"\x00" * 8) -> bytes:
-    return name.encode().ljust(32, b"\x00") + struct.pack("<ii", -1, _TAG_TYPES[typ]) + value
+def _tag(name: str, typ: str, value: bytes = b"\x00" * 8, idx: int = -1) -> bytes:
+    return name.encode().ljust(32, b"\x00") + struct.pack("<ii", idx, _TAG_TYPES[typ]) + value
 
 
 def write_ptu(path: Path, records: np.ndarray, *, record_type: int | None,
               global_resolution: float, resolution: float | None = None,
               acquisition_ms: int = 1000, sync_rate: int | None = None,
-              declared: int | None = None) -> Path:
-    """Write a minimal PTU file holding ``records`` (uint32)."""
+              declared: int | None = None,
+              int_tags: dict[tuple[str, int], int] | None = None) -> Path:
+    """Write a minimal PTU file holding ``records`` (uint32).
+
+    ``int_tags`` adds integer tags ``{(name, index): value}`` (index -1 for
+    none), e.g. ``{("HWInpChan_Offset", 1): -14300}``.
+    """
     records = np.asarray(records, dtype="<u4")
     n = len(records) if declared is None else declared
     data = b"PQTTTR\x00\x00" + b"1.0.00\x00\x00"
@@ -42,6 +47,8 @@ def write_ptu(path: Path, records: np.ndarray, *, record_type: int | None,
         data += _tag("TTResultFormat_TTTRRecType", "Int8", struct.pack("<q", record_type))
     if sync_rate is not None:
         data += _tag("TTResult_SyncRate", "Int8", struct.pack("<q", sync_rate))
+    for (name, idx), value in (int_tags or {}).items():
+        data += _tag(name, "Int8", struct.pack("<q", value), idx)
     data += _tag("Header_End", "Empty8")
     path.write_bytes(data + records.tobytes())
     return path
@@ -188,23 +195,32 @@ def t3_photon_events(ticks, period):
 
 
 def delayed_decays(rng, *, period=20000, n_pulses=400000, n_photons=80000, tau=4000.0,
-                   rise=4000, irf=60.0, delays=None, background=0.2):
+                   rise=4000, irf=60.0, delays=None, background=0.2, share=None):
     """Decays seen by detectors 1 and 2 with a fixed delay each (cables, trigger edges).
 
     Every photon belongs to a random laser pulse (every ``period`` units)
     and arrives ``rise + delays[detector]`` units after it, plus a Gaussian
     jitter of width ``irf`` and an exponential delay ``tau``; a fraction
     ``background`` is uniform. A photon pushed past the end of the period
-    belongs to the next pulse. Returns sync-sorted T3 events
+    belongs to the next pulse. ``irf`` may be a ``{detector: width}`` dict
+    (detectors with different timing jitter), and ``share`` the probability
+    of a photon going to detector 1 (default: 50/50). Returns sync-sorted T3 events
     ``(nsync, "photon", detector, dtime)`` and the array of photons
     ``(absolute time in units, detector)``.
     """
     delays = {1: 0, 2: 0} if delays is None else delays
-    detector = rng.integers(1, 3, n_photons)
+    if share is None:
+        detector = rng.integers(1, 3, n_photons)
+    else:
+        detector = np.where(rng.random(n_photons) < share, 1, 2)
     offset = np.array([delays.get(int(d), 0) for d in detector], dtype=float)
+    if isinstance(irf, dict):
+        jitter = np.array([irf[int(d)] for d in detector], dtype=float)
+    else:
+        jitter = irf
     n_bg = int(background * n_photons)
     t = (rng.integers(0, n_pulses, n_photons) * period + rise + offset
-         + rng.normal(0.0, irf, n_photons) + rng.exponential(tau, n_photons))
+         + rng.normal(0.0, 1.0, n_photons) * jitter + rng.exponential(tau, n_photons))
     t[:n_bg] = rng.uniform(0, n_pulses * period, n_bg)
     t = np.floor(t).astype(np.int64)
     inside = t >= 0

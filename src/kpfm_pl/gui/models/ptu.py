@@ -493,6 +493,15 @@ def delays_text(delays_ns: dict[int, float]) -> str:
     return ", ".join(f"{c}: {d:+.3f} ns" for c, d in delays_ns.items() if d) or "none"
 
 
+def irf_detectors_text(weights: dict[int, float] | None) -> str | None:
+    """Detectors of the IRF and their weights, e.g. ``"1: 43 %, 2: 57 %"`` (``None``: no IRF file)."""
+    if not weights:
+        return None
+    if len(weights) == 1:
+        return f"detector {next(iter(weights))}"
+    return ", ".join(f"{c}: {w * 100:.0f} %" for c, w in weights.items())
+
+
 def alignment_text(handle: LoadedFile) -> str | None:
     """How the detectors of the file were aligned on load (``None``: one detector)."""
     ptu = handle.reader
@@ -743,10 +752,17 @@ def preview_histogram(handle: LoadedFile, params: TraceParams, fit: FitParams,
                                  states, rois)
 
 
-def load_irf(path: str | Path) -> LoadedFile:
-    """Read the IRF ``.ptu`` file (run it in a job; it can be large)."""
+def load_irf(path: str | Path, options: dict[str, Any] | None = None) -> LoadedFile:
+    """Read the IRF ``.ptu`` file (run it in a job; it can be large).
+
+    ``options`` are the PTU load options of the sample; only the detector
+    alignment (``align_detectors``, ``detector_delays``) is applied, so the
+    detectors of the IRF are aligned like those of the sample and the IRF of
+    summed detectors matches the summed decay.
+    """
     from .files import load_ptu
-    return load_ptu(path)
+    keep = ("align_detectors", "detector_delays")
+    return load_ptu(path, **{k: v for k, v in (options or {}).items() if k in keep})
 
 
 def _irf_kwargs(irf: LoadedFile | None, irf_params: IRFParams | None) -> dict[str, Any]:
@@ -981,6 +997,9 @@ def fit_summary(fit: dict[str, Any]) -> dict[str, Any]:
             summary["scatter"] = float(fit["scatter"])
             summary["scatter_err"] = float(fit.get("scatter_err", np.nan))
         summary["irf_fwhm_ns"] = float(fit.get("irf_fwhm_ns", np.nan))
+        detectors = irf_detectors_text(fit.get("irf_detectors"))
+        if detectors:
+            summary["irf_detectors"] = detectors
     if fit.get("fit_background"):
         summary["offset"] = float(fit["background"])
         summary["offset_err"] = float(fit.get("background_err", np.nan))

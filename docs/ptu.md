@@ -207,6 +207,17 @@ Details:
   with the input offset of the TCSPC unit. The software alignment is for
   recordings that were made otherwise; results record it
   (`meta["detector_delays_ns"]`, `fit["detector_delays_ns"]`).
+  With the offset set, the alignment on opening finds no significant delay
+  and leaves the file as recorded, so it serves as a check: if it ever
+  corrects more than about 0.1 ns, measure the offset again (after changing
+  cables, trigger edge or level, or a detector).
+- **Detectors with different timing jitter.** The half height of the rise
+  is where the alignment lines the detectors up. A detector with a wider
+  response reaches it a little earlier, and by a different amount in a
+  sharp IRF than in a decay. Each file is then aligned slightly differently,
+  which matters when an IRF of several detectors is combined (see
+  [Several detectors](#several-detectors-and-the-irf)). Delays corrected in
+  hardware avoid this.
 - A lifetime shift and the detector selection work on the aligned data.
   A photon that the alignment moves across the end of the laser period
   belongs to the neighbouring pulse, exactly as if it had been recorded
@@ -459,8 +470,52 @@ available. The method, how to record a good IRF and the literature are in
 
 Extra results: `shift_ns`/`shift_err_ns`, `background`/`background_err`,
 `scatter`/`scatter_err`, `irf_fwhm_ns`, `irf_shifted` (the unit-area IRF
-after the shift) and `full_curve` on `irf_t_ns` (the whole period).
+after the shift), `full_curve` on `irf_t_ns` (the whole period) and, for an
+IRF file, `irf_detectors` (the detectors of the IRF and their weights).
 `ptu.irf_histogram(irf)` returns the IRF histogram after the checks.
+
+#### Several detectors and the IRF
+
+Every detector has its own IRF (its own delay and timing jitter). Record the
+IRF with all detectors running; the IRF is then taken from **the same
+detectors as the photons you fit** (the detector selection of the sample,
+see [Detectors](#detectors)):
+
+- **One detector** selected: the IRF of that detector.
+- **Several detectors summed** (the default, so that no counts are lost):
+  the IRF of each detector, weighted by that detector's share of the
+  sample's photons (over the whole file), and added up. Because a
+  convolution is linear, this is exactly the same as convolving each
+  detector's decay with its own IRF and adding the results, so the summed
+  decay can be fitted as one histogram. The share of each detector in the
+  IRF recording itself does not matter.
+
+```python
+ptu = PTU("sample.ptu")                     # detectors 1 + 2 summed
+irf = PTU("irf.ptu")
+ptu.irf_weights(irf)                        # {1: 0.43, 2: 0.57}
+fit = ptu.fit_lifetime(ptu.lifetime_histogram(), n_exp=2, irf=irf)
+ptu.set_channels(2)                         # detector 2 only: its own IRF
+```
+
+The detectors must be lined up the same way in the IRF and in the sample,
+otherwise the combined IRF has a different shape than the summed decay
+(in the worst case a double peak). A warning says so:
+
+- If both headers record the same input settings (input offsets, trigger
+  edge and level), the detectors have the same delays in both recordings,
+  so both files must be corrected by the same `detector_delays`. The
+  warning appears when the alignment on opening shifted them differently,
+  which happens when the detectors' IRFs differ in width (see
+  [Aligning the detectors](#aligning-the-detectors)). Open both files with
+  `align_detectors=False` when the delays are corrected in hardware, or
+  open the sample with `detector_delays=irf.detector_delays`.
+- Otherwise the delays between the rising edges, as opened, are compared.
+
+The simplest setup is to correct the delays in hardware (input offsets of
+the TCSPC unit) and to record sample and IRF with the same settings. To use
+an IRF file exactly as it is, pass its histogram instead:
+`fit_lifetime(hist, irf=irf.lifetime_histogram())`.
 
 ### Seam bins
 

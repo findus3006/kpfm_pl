@@ -25,11 +25,12 @@ DELAY = 580            # detector 2 is 2.9 ns late
 def _t3(tmp_path, rng, name="t3.ptu", **kwargs):
     kwargs.setdefault("delays", {1: 0, 2: DELAY})
     n_pulses = kwargs.setdefault("n_pulses", 400000)
+    int_tags = kwargs.pop("int_tags", None)
     events, photons = delayed_decays(rng, period=PERIOD, **kwargs)
     path = write_ptu(tmp_path / name, encode_t3(events, "generic"), record_type=GENERIC_T3,
                      global_resolution=PERIOD * RES, resolution=RES,
                      acquisition_ms=int(np.ceil(n_pulses * PERIOD * RES * 1e3)),
-                     sync_rate=int(round(1 / (PERIOD * RES))))
+                     sync_rate=int(round(1 / (PERIOD * RES))), int_tags=int_tags)
     return path, photons
 
 
@@ -186,3 +187,119 @@ def test_t2_without_sync_takes_given_delays_only(tmp_path):
     given = PTU(path, detector_delays={2: 1e-9})
     expected = np.maximum(ticks[2] - 200, 0) * RES
     np.testing.assert_allclose(np.sort(given.photon_times(2)), np.sort(expected), atol=1e-15)
+
+
+# ------------------------------------------------------------------ IRF of several detectors
+IRF_WIDTHS = {1: 60.0, 2: 200.0}       # 0.3 ns and 1 ns timing jitter (native units)
+
+
+def _irf_file(tmp_path, rng, name="irf.ptu", **kwargs):
+    """Scattered-laser IRF: no decay, no background, detector-specific jitter."""
+    kwargs = {"tau": 1.0, "background": 0.0, "irf": IRF_WIDTHS, "n_pulses": 100000,
+              "n_photons": 40000, "delays": {1: 0, 2: 0}, **kwargs}
+    return _t3(tmp_path, rng, name=name, **kwargs)[0]
+
+
+def _net_std_ns(p, hist):
+    """Standard deviation (ns) of a background-free IRF histogram within ±6 ns of its peak."""
+    t = p.lt_time * 1e9
+    t = t - t[int(np.argmax(hist))]
+    near = np.abs(t) < 6.0
+    w = hist[near] / hist[near].sum()
+    mean = np.sum(w * t[near])
+    return float(np.sqrt(np.sum(w * (t[near] - mean) ** 2)))
+
+
+def test_irf_of_summed_detectors_is_weighted_by_the_sample(tmp_path):
+    rng = np.random.default_rng(31)
+    # sample: 25 % of the photons on detector 1; IRF recording: 75 %
+    # no delays (as if corrected in hardware): load as recorded, see the next tests
+    sample = PTU(_t3(tmp_path, rng, "sample.ptu", delays={1: 0, 2: 0}, share=0.25,
+                     irf=IRF_WIDTHS, n_pulses=100000, n_photons=40000)[0],
+                 align_detectors=False)
+    irf = PTU(_irf_file(tmp_path, rng, share=0.75), align_detectors=False)
+    weights = sample.irf_weights(irf)
+    assert weights[1] == pytest.approx(0.25, abs=0.01)
+    assert weights[2] == pytest.approx(0.75, abs=0.01)
+    assert sample.irf_weights(np.ones(sample.n_lt_bins)) is None
+
+    combined = sample.irf_histogram(irf)
+    # net counts are kept, the shape follows the sample's detector shares
+    assert combined.sum() == pytest.approx(len(irf._all_channel), rel=0.01)
+    sigma = {c: w * 1e9 * RES for c, w in IRF_WIDTHS.items()}
+    expected = np.sqrt(0.25 * sigma[1] ** 2 + 0.75 * sigma[2] ** 2)
+    unweighted = np.sqrt(0.75 * sigma[1] ** 2 + 0.25 * sigma[2] ** 2)
+    assert _net_std_ns(sample, combined) == pytest.approx(expected, rel=0.05)
+    assert abs(_net_std_ns(sample, combined) - unweighted) > 0.2
+    # the IRF file's own detector selection does not matter
+    irf.set_channels(1)
+    assert np.allclose(sample.irf_histogram(irf), combined)
+
+
+def test_irf_follows_the_selected_detector(tmp_path):
+    rng = np.random.default_rng(32)
+    sample = PTU(_t3(tmp_path, rng, "sample.ptu", delays={1: 0, 2: 0}, n_pulses=100000,
+                     n_photons=40000)[0])
+    irf = PTU(_irf_file(tmp_path, rng, share=0.5))
+    sample.set_channels(2)
+    hist = sample.irf_histogram(irf)
+    assert hist.sum() == np.count_nonzero(irf._all_channel == 2)
+    assert sample.irf_weights(irf) == {2: 1.0}
+    assert _net_std_ns(sample, hist) == pytest.approx(IRF_WIDTHS[2] * RES * 1e9, rel=0.05)
+    # an IRF without a detector the sample uses is refused
+    only_one = PTU(_irf_file(tmp_path, rng, name="irf1.ptu", share=1.0))
+    with pytest.raises(ValueError, match=r"no photons on detector\(s\) \[2\]"):
+        sample.irf_histogram(only_one)
+    sample.set_channels(1)
+    assert sample.irf_histogram(only_one).sum() == len(only_one._all_channel)
+
+
+def test_irf_detectors_aligned_differently_warn(tmp_path):
+    rng = np.random.default_rng(33)
+    sample = PTU(_t3(tmp_path, rng, "sample.ptu", n_pulses=100000, n_photons=40000)[0])
+    assert sample.detector_delays[2] == pytest.approx(DELAY * RES, abs=0.1e-9)
+    path = _irf_file(tmp_path, rng, delays={1: 0, 2: DELAY})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sample.irf_histogram(PTU(path))                 # both aligned: no warning
+    with pytest.warns(UserWarning, match="combined IRF does not match"):
+        sample.irf_histogram(PTU(path, align_detectors=False))
+
+
+def test_fit_with_irf_of_two_detectors_reports_the_weights(tmp_path):
+    rng = np.random.default_rng(34)
+    sample = PTU(_t3(tmp_path, rng, "sample.ptu", delays={1: 0, 2: 0}, share=0.3,
+                     irf=IRF_WIDTHS, tau=400.0, background=0.05)[0], align_detectors=False)
+    irf = PTU(_irf_file(tmp_path, rng, share=0.7), align_detectors=False)
+    fit = sample.fit_lifetime(sample.lifetime_histogram(), n_exp=1, irf=irf,
+                              fit_background=True)
+    assert fit["irf_detectors"] == pytest.approx(sample.irf_weights(irf))
+    assert fit["tau"][0] == pytest.approx(400 * RES * 1e9, rel=0.05)
+
+
+def test_irf_needs_the_same_correction_for_the_same_inputs(tmp_path):
+    rng = np.random.default_rng(35)
+    # same hardware settings in both headers (input 2 corrected by -14.3 ns)
+    tags = {("HWInpChan_Offset", 0): 0, ("HWInpChan_Offset", 1): -14300,
+            ("HWInpChan_TrgEdge", 0): 0, ("HWInpChan_TrgEdge", 1): 0}
+    sample_path = _t3(tmp_path, rng, "sample.ptu", delays={1: 0, 2: 0}, irf=IRF_WIDTHS,
+                      n_pulses=100000, n_photons=40000, int_tags=tags)[0]
+    irf_path = _irf_file(tmp_path, rng, share=0.5, int_tags=tags)
+    # Different IRF widths move the rising edges of the IRF and of the decay
+    # differently, so the alignment on load shifts detector 2 differently.
+    sample, irf = PTU(sample_path), PTU(irf_path)
+    assert abs(irf.detector_delays[2] - sample.detector_delays[2]) > 0.2e-9
+    with pytest.warns(UserWarning, match="same input settings"):
+        sample.irf_histogram(irf)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        PTU(sample_path, align_detectors=False).irf_histogram(
+            PTU(irf_path, align_detectors=False))
+        PTU(sample_path, detector_delays=irf.detector_delays).irf_histogram(irf)
+    # other input settings: the rising edges are compared instead (here they agree)
+    other = dict(tags)
+    other[("HWInpChan_TrgEdge", 1)] = 1
+    changed = PTU(_irf_file(tmp_path, rng, name="irf_edge.ptu", share=0.5, int_tags=other))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sample.irf_histogram(changed)

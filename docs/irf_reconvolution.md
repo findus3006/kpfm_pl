@@ -171,6 +171,11 @@ two lifetimes merge or a lifetime runs into a bound.
 
 - Same detector, filters, TCSPC resolution (bin width), sync rate/divider,
   sync offset/cable delays and CFD settings as the sample measurement [7].
+- With two detectors behind a beam splitter: record the IRF with both
+  detectors and the same input offsets. `kpfm_pl` combines their IRFs with
+  the sample's detector shares, which is equivalent to applying each
+  detector's IRF to its own decay; see
+  [ptu.md](ptu.md#several-detectors-and-the-irf).
 - Low count rate (well below the sample's, and far below the sync rate) to
   avoid pile-up [7]; dilute the scatterer rather than using ND filters.
 - Many counts: IRF noise propagates directly into the model.

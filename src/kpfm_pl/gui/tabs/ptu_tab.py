@@ -66,6 +66,7 @@ _SUMMARY_LABELS = {
     "detector_delays": "Detector delays (corrected)",
     "irf_shift_ns": "IRF shift δ (ns)",
     "irf_fwhm_ns": "IRF FWHM (ns)",
+    "irf_detectors": "IRF detectors (weights)",
     "scatter": "Scatter s (counts)",
 }
 _TAU_INT_TOOLTIP = ("Intensity-weighted mean lifetime Σ Aᵢτᵢ² / Σ Aᵢτᵢ (equal to τ1 for one "
@@ -367,6 +368,9 @@ class PTUTab(BaseTab):
         self.ctx.log.info(f"Detector alignment: {dict(model.ALIGN_MODES)[mode]}; "
                           f"reloading {handle.name}.")
         self.ctx.load_file("ptu", handle.path)
+        if self.irf is not None:
+            # The IRF's detectors must be aligned like the sample's.
+            self.load_irf(self.irf.path, use=bool(self.irf_form.value("use")))
 
     def _build_trace_group(self) -> None:
         layout = self.add_group("Time trace", collapsible=True)
@@ -712,7 +716,9 @@ class PTUTab(BaseTab):
             self.irf_form.set_value("use", use)
             self._update_irf_fields()
 
-        self.run_job(f"Loading IRF {path.name}", lambda progress: model.load_irf(path), done,
+        options = dict(self.ctx.load_options.get("ptu", {}))
+        self.run_job(f"Loading IRF {path.name}",
+                     lambda progress: model.load_irf(path, options), done,
                      disable=[self.irf_choose_button])
 
     def clear_irf(self) -> None:
@@ -731,8 +737,13 @@ class PTUTab(BaseTab):
         self.irf_clear_button.setEnabled(has)
         # The background can be fitted with and without the IRF.
         form.set_row_visible("fit_scatter", use)
-        self.irf_label.setText(f"IRF file: {self.irf.name}" if has else
-                               "IRF file: none (optional, for reconvolution fits)")
+        text = (f"IRF file: {self.irf.name}" if has else
+                "IRF file: none (optional, for reconvolution fits)")
+        aligned = model.alignment_text(self.irf) if has else None
+        if aligned:
+            text += (f"\nIRF {aligned}. With several detectors the IRF is built from the "
+                     "detectors of the fitted photons, weighted by their share of the photons.")
+        self.irf_label.setText(text)
         if use:
             note = ("Reconvolution: the whole laser period is fitted ('Manual' fit start: "
                     "only start…end). Lifetime trace and FLIDs reuse δ, B and s of the "
