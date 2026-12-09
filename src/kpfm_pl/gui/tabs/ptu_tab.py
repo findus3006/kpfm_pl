@@ -33,6 +33,7 @@ from ..canvas import PlotPanel
 from ..fit_options import FitOptionsDialog, describe_options
 from ..forms import ParamForm
 from ..models import flid as flid_model
+from ..models import g2 as g2_model
 from ..models import ptu as model
 from .base import BaseTab
 from .flid_window import FlidWindow
@@ -898,6 +899,19 @@ class PTUTab(BaseTab):
         self.fit_form.set_choices("source", self._source_options())
         self.lt_form.set_choices("region", self._region_options())
         self.flid_form.set_choices("region", self._flid_region_options())
+        self._publish_rois()
+
+    def _publish_rois(self) -> None:
+        """Offer the ROIs of the displayed trace to the *Antibunching* tab."""
+        handle = self._handle()
+        if self.trace is None or handle is None or not self.rois:
+            self.ctx.state.ptu_rois = None
+            return
+        channels = (self._applied_channels if self._applied_channels is not None
+                    else tuple(int(c) for c in handle.reader.channels))
+        self.ctx.state.ptu_rois = g2_model.RoiSource(
+            rois=[dict(r) for r in self.rois], bintime=float(self.trace.params.bintime),
+            channels=tuple(channels), centred=not self.trace.params.laser_pulse)
 
     def _fill_triggers(self) -> None:
         f = self.trace_form
@@ -1093,6 +1107,7 @@ class PTUTab(BaseTab):
             self.ctx.log.info(f"Bin time changed: ROI count ranges scaled by {factor:g}.")
         self._fill_triggers()
         self._draw_trace()
+        self._publish_rois()
         # A new trace (other bin time or window) invalidates the previous fit.
         self.fits = []
         self._clear_fit_tables()

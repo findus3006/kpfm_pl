@@ -29,6 +29,10 @@ class AppState(QObject):
 
     ``file_changed(kind, handle)`` is emitted after a file was loaded (or
     closed, with ``handle`` ``None``).
+
+    ``ptu_rois`` holds the ROIs of the *PL lifetime* time trace (a
+    ``models.g2.RoiSource`` or ``None``), kept up to date by that tab so the
+    *Antibunching* tab can copy them.
     """
 
     file_changed = QtSignal(str, object)
@@ -36,6 +40,7 @@ class AppState(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._files: dict[str, LoadedFile | None] = {kind: None for kind in KINDS}
+        self.ptu_rois = None
 
     def get(self, kind: str) -> LoadedFile | None:
         return self._files[kind]

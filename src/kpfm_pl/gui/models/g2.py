@@ -8,13 +8,16 @@ neither uses nor changes the detector selection and the cached time trace of
 the *PL lifetime* tab, so both tabs can work on the same file.
 
 A region is the whole time window, the on state (bins with at least a given
-percentage of the maximum count of the window) or an ROI drawn on the trace.
+percentage of the maximum count of the window), an ROI drawn on the trace or
+each ROI in turn (one correlogram per ROI, :func:`compute_each_roi`). ROIs of
+the *PL lifetime* tab can be copied over with :func:`import_rois`, which
+rescales their count ranges to the bin time of the detector trace.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -28,6 +31,9 @@ __all__ = [
     "G2TraceParams",
     "G2Params",
     "G2Result",
+    "G2MultiResult",
+    "RoiSource",
+    "import_rois",
     "unavailable_reason",
     "detector_options",
     "describe_g2_file",
@@ -35,14 +41,20 @@ __all__ = [
     "region_options",
     "selection",
     "compute_g2",
+    "compute_each_roi",
     "result_rows",
+    "multi_result_rows",
     "g2_title",
+    "multi_title",
     "trace_payload",
     "g2_payload",
+    "multi_payload",
 ]
 
 #: Regions besides the ROIs (``"roi:<n>"``, 1-based).
 REGIONS = (("all", "Whole time window"), ("on", "On state"))
+#: Offered once ROIs exist: one correlogram per ROI, overlaid.
+EACH_ROI = ("each", "Each ROI (overlaid)")
 
 
 @dataclass
@@ -61,7 +73,8 @@ class G2TraceParams:
 class G2Params:
     """Region and correlation settings of ``PTU.g2`` (times in the GUI units).
 
-    ``region`` is ``"all"``, ``"on"`` or ``"roi"`` (then ``roi``, 0-based).
+    ``region`` is ``"all"``, ``"on"``, ``"roi"`` (then ``roi``, 0-based) or
+    ``"each"`` (every ROI separately, see :func:`compute_each_roi`).
     ``tstart``/``tend`` (s, ``tend=None``: end of file) limit the time window
     of ``"all"`` and ``"on"``; ``on_percent`` is the on-state threshold in %
     of the largest count in that window. The lag settings are in ns; ``None``
@@ -80,7 +93,7 @@ class G2Params:
     window_ns: float | None = None
 
     def validate(self) -> None:
-        if self.region not in ("all", "on", "roi"):
+        if self.region not in ("all", "on", "roi", "each"):
             raise ValueError(f"Unknown region {self.region!r}.")
         if not 0 < self.on_percent <= 100:
             raise ValueError("The on-state threshold must lie between 0 and 100 %.")
@@ -111,6 +124,67 @@ class G2Result:
     region: dict[str, float | None]
     region_name: str
     rois: list[dict[str, float]] = field(default_factory=list)
+    roi_index: int | None = None   # 0-based ROI of an "each ROI" computation
+
+
+@dataclass
+class G2MultiResult:
+    """One correlation per ROI (``region="each"``), overlaid in the ROI colours.
+
+    ``skipped`` lists ``(roi index, message)`` of ROIs without bins or photons.
+    """
+
+    results: list[G2Result]
+    skipped: list[tuple[int, str]] = field(default_factory=list)
+
+
+@dataclass
+class RoiSource:
+    """ROIs of another trace (the *PL lifetime* tab) and what their counts mean.
+
+    ``bintime`` and ``channels`` (the detectors summed in that trace) give the
+    count range its meaning; ``centred`` marks a legacy trace built with
+    ``laser_pulse=False``, whose time axis is not the file time.
+    """
+
+    rois: list[dict[str, float]]
+    bintime: float
+    channels: tuple[int, ...]
+    centred: bool = False
+
+
+def import_rois(source: RoiSource | None,
+                target: G2TraceParams) -> tuple[list[dict[str, float]], list[str]]:
+    """Copy ROIs of another trace onto the detector trace of ``target``.
+
+    The time windows are kept (both traces use the file time). Counts per bin
+    grow with the bin time, so the count ranges are multiplied by
+    ``target.bintime / source.bintime``. Returns ``(rois, warnings)``; a
+    warning says when the source trace sums other detectors than the two
+    correlated ones, because the count ranges then select different bins.
+
+    Raises ``ValueError`` if there is nothing to copy or the time axes differ.
+    """
+    if source is None or not source.rois:
+        raise ValueError("The 'PL lifetime' tab has no ROIs to copy (draw them on its "
+                         "time trace first).")
+    if source.centred:
+        raise ValueError("The 'PL lifetime' trace was built with 'Laser pulse' off: its "
+                         "time axis is centred, not the file time, so its ROIs cannot be "
+                         "copied.")
+    factor = float(target.bintime) / float(source.bintime)
+    rois = [{"x_min": float(r["x_min"]), "x_max": float(r["x_max"]),
+             "y_min": float(r["y_min"]) * factor, "y_max": float(r["y_max"]) * factor}
+            for r in source.rois]
+    warnings = []
+    pair = sorted(target.channels())
+    if sorted(source.channels) != pair:
+        names = " + ".join(map(str, sorted(source.channels))) or "–"
+        warnings.append(
+            f"The 'PL lifetime' trace counts detector(s) {names}, the antibunching trace "
+            f"detectors {pair[0]} + {pair[1]}: the copied count ranges were rescaled to the "
+            "bin time only and select other time bins. Check them on the trace.")
+    return rois, warnings
 
 
 def unavailable_reason(handle: LoadedFile | None) -> str | None:
@@ -156,12 +230,15 @@ def compute_detector_trace(handle: LoadedFile, params: G2TraceParams) -> Signal:
 
 
 def region_options(rois: Sequence[dict[str, float]]) -> list[tuple[str, str]]:
-    return [*REGIONS, *((f"roi:{i + 1}", f"ROI {i + 1}") for i in range(len(rois)))]
+    options = [*REGIONS, *((f"roi:{i + 1}", f"ROI {i + 1}") for i in range(len(rois)))]
+    return options + [EACH_ROI] if rois else options
 
 
 def selection(params: G2Params, trace: Signal,
               rois: Sequence[dict[str, float]]) -> tuple[dict[str, float | None], str]:
     """``({x_min, x_max, y_min, y_max}, name)`` of the region for ``PTU.g2``."""
+    if params.region == "each":
+        raise ValueError("'Each ROI' has one region per ROI (use compute_each_roi).")
     if params.region == "roi":
         if not 0 <= params.roi < len(rois):
             raise ValueError(f"ROI {params.roi + 1} does not exist ({len(rois)} ROI(s) drawn).")
@@ -199,6 +276,38 @@ def compute_g2(handle: LoadedFile, trace_params: G2TraceParams, params: G2Params
                         progress=progress, **bounds, **params.g2_kwargs())
     return G2Result(signal, trace_params, params, str(handle.path), bounds, name,
                     [dict(r) for r in rois])
+
+
+def compute_each_roi(handle: LoadedFile, trace_params: G2TraceParams, params: G2Params,
+                     rois: Sequence[dict[str, float]],
+                     progress: Callable[[int, int], Any] | None = None) -> G2MultiResult:
+    """One correlation per ROI with the same lag settings (``region="each"``).
+
+    ROIs without time bins or photons are skipped and listed in ``skipped``.
+    """
+    if not rois:
+        raise ValueError("Draw or copy ROIs first: 'Each ROI' has none to correlate.")
+    results: list[G2Result] = []
+    skipped: list[tuple[int, str]] = []
+    steps = 1000
+    for index in range(len(rois)):
+        one = replace(params, region="roi", roi=index)
+        step = None
+        if progress is not None:
+            def step(done: int, total: int, _k: int = index) -> Any:
+                fraction = done / total if total else 1.0
+                return progress(_k * steps + int(steps * fraction), len(rois) * steps)
+        try:
+            result = compute_g2(handle, trace_params, one, rois, step)
+        except ValueError as exc:
+            skipped.append((index, str(exc)))
+            continue
+        result.roi_index = index
+        results.append(result)
+    if not results:
+        raise ValueError("None of the ROIs could be correlated: "
+                         + "; ".join(f"ROI {i + 1}: {m}" for i, m in skipped))
+    return G2MultiResult(results, skipped)
 
 
 def _ns(value: float | None) -> str:
@@ -263,6 +372,33 @@ def g2_title(result: G2Result) -> str:
             f"g2(0) = {format_uncertainty(meta['g2_0'], meta['g2_0_err'])} ({meta['method']})")
 
 
+def multi_result_rows(multi: G2MultiResult) -> list[tuple[str, list[str], str]]:
+    """``(label, [value per ROI], tooltip)`` rows of the per-ROI results table.
+
+    The region row is left out (the column titles name the ROIs); rows only
+    some ROIs have show "–" for the others.
+    """
+    order: list[str] = []
+    values: dict[str, dict[int, str]] = {}
+    tips: dict[str, str] = {}
+    for k, result in enumerate(multi.results):
+        for label, value, tip in result_rows(result):
+            if label == "Region":
+                continue
+            if label not in values:
+                order.append(label)
+                values[label], tips[label] = {}, tip
+            values[label][k] = value
+    return [(label, [values[label].get(k, "–") for k in range(len(multi.results))],
+             tips[label]) for label in order]
+
+
+def multi_title(multi: G2MultiResult) -> str:
+    first = multi.results[0].signal
+    method = first.meta["method"]
+    return f"{first.label}, each ROI ({method})"
+
+
 def trace_payload(handle: LoadedFile, trace: Signal, params: G2TraceParams) -> ExportPayload:
     metadata = build_metadata("PTU detector trace (antibunching tab)", sources=[handle.path],
                               parameters=asdict(params))
@@ -296,3 +432,41 @@ def g2_payload(result: G2Result) -> ExportPayload:
     stem = s.label.split(" g2")[0]
     return ExportPayload(metadata, signals=[coincidences, normalised],
                          default_name=f"{stem}_g2_{a}x{b}")
+
+
+def multi_payload(multi: G2MultiResult) -> ExportPayload:
+    """All ROI correlograms in one CSV: coincidences and normalised g2 per ROI.
+
+    The lag axes are identical (same lag settings), so the signals share the
+    lag column. The results of every ROI are in the metadata under its name.
+    """
+    signals: list[Signal] = []
+    results: dict[str, Any] = {}
+    for result in multi.results:
+        s, name = result.signal, result.region_name
+        lag_ns = np.asarray(s.x, dtype=float) * 1e9
+        signals += [Signal(lag_ns, s.y, label=f"{name} coincidences",
+                           units={"x": "ns", "y": "counts"}),
+                    Signal(lag_ns, s.meta["g2"], label=f"{name} g2 normalised",
+                           units={"x": "ns", "y": ""})]
+        meta = s.meta
+        entry = {key: meta[key] for key in ("g2_0", "g2_0_err", "method", "period", "delay",
+                                            "window", "photons", "rates", "duration",
+                                            "selected_bins", "expected_per_bin")}
+        for key in ("centre_area", "side_areas", "mean_side_area", "n_side_peaks"):
+            if key in meta:
+                entry[key] = meta[key]
+        results[name] = {"roi": result.region, **entry}
+    first = multi.results[0]
+    meta = first.signal.meta
+    metadata = build_metadata(
+        "PTU second-order correlation g2 (antibunching), each ROI",
+        sources=[first.source],
+        parameters={"trace": asdict(first.trace_params), "g2": asdict(first.params),
+                    "lag_bin": meta["lag_bin"], "max_lag": meta["max_lag"],
+                    "rois": first.rois,
+                    "skipped": {f"ROI {i + 1}": m for i, m in multi.skipped}},
+        results=results)
+    a, b = meta["channels"]
+    stem = first.signal.label.split(" g2")[0]
+    return ExportPayload(metadata, signals=signals, default_name=f"{stem}_g2_{a}x{b}_rois")

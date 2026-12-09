@@ -342,11 +342,20 @@ excitation (see [ptu.md](ptu.md#second-order-correlation-g2-antibunching)).
    time rescales the count range of existing ROIs.
 2. **Regions of interest**: draw boxes on the trace (left-drag) or type them
    in, as in *PL lifetime*. A box selects the time bins inside its time
-   window and count range.
+   window and count range. **Copy ROIs from 'PL lifetime'** replaces them by
+   the ROIs of the *PL lifetime* time trace, with the same numbers and
+   colours. The time windows are kept. The count ranges are rescaled to this
+   trace's bin time (counts per bin grow with the bin time). The
+   antibunching trace always counts detectors A + B. If *PL lifetime* counts
+   other detectors (e.g. only detector 1), the same count range selects other
+   time bins here: the log warns, so check the boxes on the trace. ROIs of a
+   trace built with *Laser pulse* off (centred legacy trace) cannot be
+   copied.
 3. **Correlation**: *Photons of* chooses the whole time window (*From*/*To*),
    the **on state** (bins with at least *On state ≥* % of the largest count
    in that window, e.g. the bright periods of a blinking emitter, shown as a
-   dotted line on the trace) or one ROI. The lag settings are automatic by
+   dotted line on the trace), one ROI, or **Each ROI** (one correlogram per
+   ROI with the same lag settings). The lag settings are automatic by
    default:
    - *Max lag* 5.5 laser periods (centre peak plus five side peaks on each
      side), or 500 ns without a period;
@@ -365,9 +374,15 @@ excitation (see [ptu.md](ptu.md#second-order-correlation-g2-antibunching)).
    light). The table gives **g2(0)** ± error, the method, the region, the
    duration, photons and count rates per detector, the peak areas, period,
    delay, window and lag settings. g2(0) < 0.5 shows a single emitter.
+   With **Each ROI** the correlograms are overlaid in the ROI colours (the
+   legend gives each g2(0)), and the table has one column per ROI. *Plot:
+   Normalised g2* makes ROIs of different brightness comparable. The shaded
+   peak areas are those of the first ROI. ROIs without time bins or photons
+   are skipped (see the log).
 
 Exports: the trace, and the correlogram as coincidences and normalised g2
-against the lag in ns, with all settings and results.
+against the lag in ns, with all settings and results. With *Each ROI* one
+CSV holds both columns for every ROI and the results of each ROI.
 
 ## Correlate (KPFM ↔ PL)
 

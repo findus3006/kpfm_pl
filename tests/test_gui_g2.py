@@ -111,7 +111,7 @@ def test_model_regions_and_availability(emitter_file, picoharp_file):
     assert bounds == roi and name == "ROI 1"
     with pytest.raises(ValueError, match="does not exist"):
         model.selection(model.G2Params(region="roi", roi=1), trace, [roi])
-    assert [v for v, _ in model.region_options([roi])] == ["all", "on", "roi:1"]
+    assert [v for v, _ in model.region_options([roi])] == ["all", "on", "roi:1", "each"]
     assert model.G2Params(period_ns=50.0, delay_ns=-2.0).g2_kwargs() == \
         pytest.approx({"period": 5e-8, "delay": -2e-9})
     with pytest.raises(ValueError, match="threshold"):
@@ -194,3 +194,85 @@ def test_tab_uses_an_entered_period_for_picoharp_files(window, qtbot, picoharp_f
     tab.g2_form.set_value("period_ns", 100.0)
     result = _compute(window, qtbot, tab)
     assert result.signal.meta["method"] == "pulsed" and result.signal.meta["g2_0"] < 0.2
+
+
+# ------------------------------------------------------------ ROIs per region
+def test_model_imports_rois_rescaled_and_warns_on_other_detectors():
+    target = model.G2TraceParams(bintime=0.01, channel_a=1, channel_b=2)
+    roi = {"x_min": 1.0, "x_max": 2.0, "y_min": 100.0, "y_max": 500.0}
+    source = model.RoiSource([roi], bintime=0.05, channels=(2, 1))
+    rois, warnings = model.import_rois(source, target)
+    assert rois == [pytest.approx({"x_min": 1.0, "x_max": 2.0, "y_min": 20.0,
+                                   "y_max": 100.0})]
+    assert warnings == []
+    rois, warnings = model.import_rois(model.RoiSource([roi], 0.01, (1,)), target)
+    assert rois[0]["y_max"] == 500.0
+    assert len(warnings) == 1 and "detector(s) 1" in warnings[0]
+    with pytest.raises(ValueError, match="no ROIs"):
+        model.import_rois(None, target)
+    with pytest.raises(ValueError, match="Laser pulse"):
+        model.import_rois(model.RoiSource([roi], 0.05, (1, 2), centred=True), target)
+
+
+def test_model_computes_each_roi_and_skips_empty_ones(emitter_file, tmp_path):
+    handle = load_ptu(emitter_file)
+    trace_params = model.G2TraceParams(bintime=1e-3)
+    rois = [{"x_min": 0.0, "x_max": 0.005, "y_min": 0.0, "y_max": 1e9},
+            {"x_min": 0.005, "x_max": 0.010, "y_min": 0.0, "y_max": 1e9},
+            {"x_min": 0.0, "x_max": 0.040, "y_min": 1e8, "y_max": 1e9}]   # no bins
+    assert model.region_options(rois)[-1][0] == "each"
+    assert all(v != "each" for v, _ in model.region_options([]))
+    with pytest.raises(ValueError, match="one region per ROI"):
+        model.selection(model.G2Params(region="each"), None, rois)
+    calls = []
+    multi = model.compute_each_roi(handle, trace_params, model.G2Params(region="each"),
+                                   rois, progress=lambda d, t: calls.append((d, t)))
+    assert [r.roi_index for r in multi.results] == [0, 1]
+    assert [r.region_name for r in multi.results] == ["ROI 1", "ROI 2"]
+    assert multi.skipped[0][0] == 2 and "no time bins" in multi.skipped[0][1]
+    assert calls and all(t == 3000 for _, t in calls)
+    # the bright first 5 ms (single emitter) show antibunching
+    assert multi.results[0].signal.meta["g2_0"] < 0.3
+    rows = {label: values for label, values, _ in model.multi_result_rows(multi)}
+    assert "Region" not in rows and len(rows["g2(0)"]) == 2
+    assert "each ROI" in model.multi_title(multi)
+    path = write_payload_csv(tmp_path / "each.csv", model.multi_payload(multi))
+    text = path.read_text(encoding="utf-8")
+    assert "each ROI" in text and "ROI 2 g2 normalised" in text and "skipped" in text
+    with pytest.raises(ValueError, match="None of the ROIs"):
+        model.compute_each_roi(handle, trace_params, model.G2Params(region="each"),
+                               rois[2:])
+
+
+def test_tab_copies_ptu_rois_and_overlays_each_roi(window, qtbot, emitter_file):
+    from kpfm_pl.gui.tabs.ptu_tab import PTUTab
+
+    ptu_tab = next(t for t in window.tab_widgets if isinstance(t, PTUTab))
+    ptu_tab.trace_form.set_value("bintime", 2e-3)
+    tab = _load(window, qtbot, emitter_file)
+    qtbot.waitUntil(lambda: ptu_tab.trace is not None and not window.runner.busy,
+                    timeout=60000)
+    tab.copy_ptu_rois()                       # nothing drawn yet: only a warning
+    assert tab.rois == [] and window.ctx.state.ptu_rois is None
+    ptu_tab.set_rois([{"x_min": 0.0, "x_max": 0.005, "y_min": 0.0, "y_max": 1e6},
+                      {"x_min": 0.010, "x_max": 0.015, "y_min": 0.0, "y_max": 1e6}])
+    source = window.ctx.state.ptu_rois
+    assert source.bintime == 2e-3 and source.channels == (1, 2)
+    tab.copy_ptu_rois()
+    assert len(tab.rois) == 2
+    assert tab.rois[0]["y_max"] == pytest.approx(5e5)       # 1 ms / 2 ms bins
+    tab.g2_form.set_value("region", "each")
+    assert not tab.g2_form.fields["tstart"].isVisibleTo(tab)
+    multi = _compute(window, qtbot, tab)
+    assert isinstance(multi, model.G2MultiResult) and len(multi.results) == 2
+    assert tab.result_table.columnCount() == 3
+    assert tab.result_table.horizontalHeaderItem(2).text() == "ROI 2"
+    ax = tab.g2_plot.figure.axes[0]
+    assert [line.get_label().split(":")[0] for line in ax.lines] == ["ROI 1", "ROI 2"]
+    tab.g2_form.set_value("plot", "normalised")
+    assert "normalised" in tab.g2_plot.figure.axes[0].get_ylabel()
+    assert tab._g2_payload().default_name.endswith("_rois")
+    # a single region afterwards gives the two-column table again
+    tab.g2_form.set_value("region", "roi:1")
+    _compute(window, qtbot, tab)
+    assert tab.result_table.columnCount() == 2
