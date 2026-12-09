@@ -367,7 +367,17 @@ excitation (see [ptu.md](ptu.md#second-order-correlation-g2-antibunching)).
      detectors' decays when the file has lifetimes (about 0 after the
      detector alignment), otherwise from the peak comb; the table says
      which, and lists the delays corrected on loading;
-   - *Peak window ±* half a period.
+   - *Peak window ±* half a period (with a gate: the gate width plus
+     |delay| and two lag bins).
+
+   **Microtime gate**: tick *Gate* to correlate only photons that arrive
+   *From*–*To* ns after the rising edge of the decay, on both detectors
+   (default −0.5 to 2 ns: the fast biexciton photons of a quantum dot; a
+   late gate such as 10–60 ns leaves the exciton alone). The edge is the
+   half-height point of the rise of the summed decay of both detectors over
+   the whole file, so the first half of the rise lies before 0. See
+   [ptu.md](ptu.md#microtime-gate-early-and-late-photons) for why g2(0)
+   of a quantum dot stays low even above saturation and what the gate shows.
 4. **Compute g2** runs in the background (*Cancel* stops it). The plot shows
    the coincidences against the lag, with the centre peak (red) and the side
    peaks used (blue); *Plot* switches to the normalised g2 (1 = uncorrelated
@@ -379,10 +389,27 @@ excitation (see [ptu.md](ptu.md#second-order-correlation-g2-antibunching)).
    Normalised g2* makes ROIs of different brightness comparable. The shaded
    peak areas are those of the first ROI. ROIs without time bins or photons
    are skipped (see the log).
+   With a gate the table also gives the gate, the share of each detector's
+   photons inside it and the rising edge, and the plot tab **Decay & gate**
+   shows the decay of the correlated photons (log scale, before gating;
+   one curve per ROI with *Each ROI*) with the gate shaded.
+5. **Gate scan**: g2(0) of a narrow gate sliding along the decay, for the
+   photons (*Photons of*, including *Each ROI*) and lag settings of
+   *Correlation*; its own gate settings are not used. *Gate width* (default
+   1 ns), *Step* (default: the width, gates side by side), *From* (default
+   −1 ns, the whole rise) and *To* (default one laser period later) set the
+   gates. **Scan gate** runs in the background; the table gets one row per
+   gate and one g2(0) column per region, and **Decay & gate** shows the
+   decay (top, scanned range shaded) and g2(0) ± error against the gate
+   centre (bottom). Both photons of a pair must fall into the gate, so
+   narrow gates need many photons: watch the error bars.
 
 Exports: the trace, and the correlogram as coincidences and normalised g2
 against the lag in ns, with all settings and results. With *Each ROI* one
-CSV holds both columns for every ROI and the results of each ROI.
+CSV holds both columns for every ROI and the results of each ROI. The
+**Decay & gate** plot exports the decays against the time after the edge
+(gated g2) or, after a scan, g2(0), its error and the photons per detector
+against the gate centre for every region.
 
 ## Correlate (KPFM ↔ PL)
 

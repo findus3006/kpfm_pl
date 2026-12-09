@@ -9,6 +9,7 @@ from ptu_writer import (
     GENERIC_T3,
     PICOHARP_T2,
     antibunching_events,
+    cascade_events,
     encode_t2,
     encode_t3,
     t3_photon_events,
@@ -63,6 +64,18 @@ def t3_file(tmp_path):
                      encode_t3(t3_photon_events(ticks, PERIOD), "generic"),
                      record_type=GENERIC_T3, global_resolution=PERIOD * TICK,
                      resolution=TICK, acquisition_ms=20, sync_rate=10_000_000)
+
+
+@pytest.fixture
+def cascade_file(tmp_path):
+    """MultiHarp T3 of a saturated quantum dot with a weak biexciton cascade, 10 ms."""
+    rng = np.random.default_rng(24)
+    ticks = cascade_events(rng, period=PERIOD, n_pulses=100000, p_x=0.9, p_xx=0.1,
+                           tau_x=800.0)
+    return write_ptu(tmp_path / "cascade.ptu",
+                     encode_t3(t3_photon_events(ticks, PERIOD), "generic"),
+                     record_type=GENERIC_T3, global_resolution=PERIOD * TICK,
+                     resolution=TICK, acquisition_ms=10, sync_rate=10_000_000)
 
 
 @pytest.fixture
@@ -276,3 +289,96 @@ def test_tab_copies_ptu_rois_and_overlays_each_roi(window, qtbot, emitter_file):
     tab.g2_form.set_value("region", "roi:1")
     _compute(window, qtbot, tab)
     assert tab.result_table.columnCount() == 2
+
+
+# ------------------------------------------------------------ microtime gate
+def test_model_gate_kwargs_rows_and_export(cascade_file, tmp_path):
+    assert "gate" not in model.G2Params().g2_kwargs()
+    params = model.G2Params(gate=True, gate_start_ns=-0.5, gate_end_ns=1.5, period_ns=100.0)
+    assert params.g2_kwargs()["gate"] == pytest.approx((-0.5e-9, 1.5e-9))
+    assert "gate" not in params.scan_kwargs() and "period" not in params.scan_kwargs()
+    with pytest.raises(ValueError, match="gate must end"):
+        model.G2Params(gate=True, gate_start_ns=2.0, gate_end_ns=1.0).validate()
+    model.G2Params(gate=False, gate_start_ns=2.0, gate_end_ns=1.0).validate()  # unused
+
+    handle = load_ptu(cascade_file)
+    trace_params = model.G2TraceParams(bintime=1e-3)
+    whole = model.compute_g2(handle, trace_params, model.G2Params())
+    early = model.compute_g2(handle, trace_params,
+                             model.G2Params(gate=True, gate_start_ns=-0.5, gate_end_ns=1.5))
+    assert early.signal.meta["g2_0"] > 1.5 * whole.signal.meta["g2_0"]
+    rows = {label: value for label, value, _ in model.result_rows(early)}
+    assert rows["Gate"] == "-0.5 to 1.5 ns after the rise"
+    assert rows["Gated photons"].count("%") == 2 and "after the pulse" in rows["Rising edge"]
+    assert "Gate" not in {label for label, _, _ in model.result_rows(whole)}
+    text = write_payload_csv(tmp_path / "g2.csv", model.g2_payload(early)).read_text(
+        encoding="utf-8")
+    assert "gate_edge" in text and "photons_ungated" in text
+    decay = model.decay_payload([early])
+    assert decay.signals[0].units == {"x": "ns", "y": "counts"}
+    assert decay.default_name.endswith("_gate")
+    assert model.decay_payload([whole]) is None
+
+
+def test_model_gate_scan_of_a_region_and_of_each_roi(cascade_file, tmp_path):
+    handle = load_ptu(cascade_file)
+    trace_params = model.G2TraceParams(bintime=1e-3)
+    scan = model.G2ScanParams(width_ns=1.0, start_ns=-1.0, stop_ns=10.0)
+    assert scan.kwargs() == pytest.approx({"width": 1e-9, "start": -1e-9, "stop": 1e-8})
+    with pytest.raises(ValueError, match="one gate width"):
+        model.G2ScanParams(width_ns=5.0, start_ns=0.0, stop_ns=2.0).validate()
+    result = model.compute_gate_scan(handle, trace_params, model.G2Params(), scan)
+    assert len(result.results) == 1 and result.results[0].signal.x.size == 11
+    rows = model.scan_rows(result)
+    assert len(rows) == 11 and rows[0][0] == "-1 … 0 ns" and len(rows[0][1]) == 1
+    assert "gates of 1 ns" in model.scan_title(result)
+
+    rois = [{"x_min": 0.0, "x_max": 0.005, "y_min": 0.0, "y_max": 1e9},
+            {"x_min": 0.005, "x_max": 0.010, "y_min": 0.0, "y_max": 1e9},
+            {"x_min": 0.0, "x_max": 0.010, "y_min": 1e8, "y_max": 1e9}]   # no bins
+    calls = []
+    each = model.compute_gate_scan(handle, trace_params, model.G2Params(region="each"), scan,
+                                   rois, progress=lambda d, t: calls.append((d, t)))
+    assert [r.roi_index for r in each.results] == [0, 1] and each.skipped[0][0] == 2
+    assert calls and all(t == 3000 for _, t in calls)
+    assert len(model.scan_rows(each)[0][1]) == 2
+    payload = model.scan_payload(each)
+    labels = [sig.label for sig in payload.signals]
+    assert labels[:4] == ["ROI 1 g2(0)", "ROI 1 g2(0) error", "ROI 1 photons 1",
+                          "ROI 1 photons 2"]
+    text = write_payload_csv(tmp_path / "scan.csv", payload).read_text(encoding="utf-8")
+    assert "sliding microtime gate" in text and "skipped" in text
+    assert payload.default_name.endswith("_gate_scan")
+
+
+def test_tab_gates_g2_and_scans_the_gate(window, qtbot, cascade_file):
+    tab = _load(window, qtbot, cascade_file)
+    assert not tab.g2_form.fields["gate_start_ns"].isVisibleTo(tab)
+    assert tab._gate_payload() is None
+    tab.g2_form.set_value("gate", True)
+    assert tab.g2_form.fields["gate_start_ns"].isVisibleTo(tab)
+    tab.g2_form.set_value("gate_end_ns", 1.5)
+    result = _compute(window, qtbot, tab)
+    assert result.signal.meta["gate"] == pytest.approx((-0.5e-9, 1.5e-9))
+    rows = {tab.result_table.item(r, 0).text(): tab.result_table.item(r, 1).text()
+            for r in range(tab.result_table.rowCount())}
+    assert rows["Gate"].startswith("-0.5 to 1.5 ns")
+    ax = tab.gate_plot.figure.axes[0]
+    assert ax.get_yscale() == "log"
+    assert any(p.get_label().startswith("Gate (") for p in ax.patches)
+    assert tab._gate_payload().default_name.endswith("_gate")
+    # without the gate the decay plot explains how to get it
+    tab.g2_form.set_value("gate", False)
+    _compute(window, qtbot, tab)
+    assert tab.gate_view is None and tab._gate_payload() is None
+
+    tab.scan_form.set_value("width_ns", 2.0)
+    tab.scan_form.set_value("stop_ns", 11.0)
+    tab.run_scan()
+    qtbot.waitUntil(lambda: isinstance(tab.gate_view, model.G2ScanResult)
+                    and not window.runner.busy, timeout=60000)
+    assert tab.result_table.rowCount() == 6 and tab.result_table.columnCount() == 2
+    assert tab.result_table.horizontalHeaderItem(1).text().startswith("g2(0) whole")
+    assert len(tab.gate_plot.figure.axes) == 2
+    assert tab.plots.currentWidget() is tab.gate_plot
+    assert tab._gate_payload().default_name.endswith("_gate_scan")

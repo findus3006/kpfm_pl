@@ -37,6 +37,7 @@ from .utils import (
     TriggerPoint,
     fit_window_mask,
     lifetime_from_truncated_mean,
+    peak_delay,
     photon_correlation,
     prerise_mask,
     pulsed_g2_zero,
@@ -93,6 +94,10 @@ _ALIGN_SUBSETS = 8
 ALIGN_MAX_ERROR_S = 0.25e-9
 ALIGN_SIGNIFICANCE = 3.0
 _ALIGN_MIN_PHOTONS = 1000
+#: Share of the laser period before the rising edge in the microtimes of a
+#: g2 gate (``PTU.g2(gate=...)``): photons up to 10 % of a period before the
+#: edge get negative times, all later ones positive.
+GATE_LEAD = 0.1
 #: Largest difference (s) between the detector delays of an IRF file and of
 #: the sample that passes without a warning when the IRF of several detectors
 #: is combined (about a third of a SPAD IRF; a smaller mismatch widens the
@@ -1313,13 +1318,154 @@ class PTU:
                       meta={"bintime": float(bintime), "bin_durations": durations,
                             "channels": chosen})
 
+    def _g2_pair(self, channels: Sequence[int]) -> list[int]:
+        """The two detectors of a correlation, checked against the file."""
+        pair = self._detector_list(channels)
+        if len(pair) != 2 or pair[0] == pair[1]:
+            raise ValueError("channels must name two different detectors, e.g. (1, 2).")
+        return pair
+
+    def _g2_lags(self, period: float | None, max_lag: float | None,
+                 lag_bin: float | None) -> tuple[float, float | None, float, int]:
+        """``(tick, period, max_lag, lag bin in ticks)`` of a correlation (defaults filled in)."""
+        # Unit of the arrival times: the time tag (T2) or the lifetime bin (T3,
+        # whose times are pulse number x period + delay, see photon_times).
+        tick = float(self.timetag_resolution if self.measurement_mode == "T2"
+                     else self.resolution)
+        if period is None and self.has_lifetime and np.isfinite(self.rep_time):
+            period = float(self.rep_time)
+        if period is not None and (not np.isfinite(period) or period <= 0):
+            raise ValueError("period must be a positive number of seconds or None.")
+        if max_lag is None:
+            max_lag = 5.5 * period if period is not None else 500e-9
+        if lag_bin is None:
+            lag_bin = period / 200.0 if period is not None else 1e-9
+        if not np.isfinite(max_lag) or max_lag <= 0 or not np.isfinite(lag_bin) or lag_bin <= 0:
+            raise ValueError("max_lag and lag_bin must be positive numbers of seconds.")
+        return tick, period, float(max_lag), max(int(round(lag_bin / tick)), 1)
+
+    def _g2_region(self, pair: list[int], bintime: float, roi: dict[str, float] | None,
+                   x_min: float | None, x_max: float | None, y_min: float | None,
+                   y_max: float | None) -> tuple[list[np.ndarray], np.ndarray, float, int,
+                                                 dict[str, float | None]]:
+        """Photons of the two detectors in the selected time bins of :meth:`g2`.
+
+        Returns ``(indices, times, duration, selected_bins, bounds)``:
+        ``indices`` holds one array per detector into the photons of the file,
+        ``times`` the arrival times of all photons (:meth:`photon_times`).
+        """
+        if roi is not None:
+            x_min, x_max = roi.get("x_min"), roi.get("x_max")
+            y_min, y_max = roi.get("y_min"), roi.get("y_max")
+        trace = self.detector_trace(bintime, pair)
+        left = np.asarray(trace.x, dtype=float)
+        durations = np.asarray(trace.meta["bin_durations"], dtype=float)
+        counts = np.asarray(trace.y, dtype=float)
+        xmn = 0.0 if x_min is None else float(x_min)
+        xmx = np.inf if x_max is None else float(x_max)
+        ymn = -np.inf if y_min is None else float(y_min)
+        ymx = np.inf if y_max is None else float(y_max)
+        selected = ((left + durations > xmn) & (left < xmx)
+                    & (counts >= ymn) & (counts < ymx))
+        if not selected.any():
+            raise ValueError("The selected region contains no time bins.")
+        times = self.photon_times()
+        index = np.minimum((times / bintime).astype(np.int64), selected.size - 1)
+        keep = selected[index]
+        indices = [np.flatnonzero(keep & (self._all_channel == c)) for c in pair]
+        bounds = {"x_min": x_min, "x_max": x_max, "y_min": y_min, "y_max": y_max}
+        return indices, times, float(durations[selected].sum()), int(selected.sum()), bounds
+
+    def _gate_edge(self, pair: list[int]) -> float:
+        """Rising edge of the summed decay of ``pair`` (all photons), in lifetime bins.
+
+        The zero of a microtime gate: the half-height point of the rise
+        (:func:`~kpfm_pl.utils.rising_edge_position`), measured on the whole
+        file so every region of the file shares the same zero.
+        """
+        self._require_lifetime()
+        period_units = float(self.rep_time / self.resolution)
+        if not np.isfinite(period_units) or period_units < 8:
+            raise ValueError("The microtime gate needs the laser period of the file.")
+        n_bins = int(np.ceil(period_units - 1e-9))
+        micro = self._all_raw_dtime[np.isin(self._all_channel, pair)].astype(float)
+        if micro.size == 0:
+            raise ValueError("The two detectors have no photons to locate the rising edge.")
+        bins = np.minimum(np.floor(np.mod(micro, period_units)).astype(np.int64), n_bins - 1)
+        hist = np.bincount(bins, minlength=n_bins)
+        coarse = max(min(ALIGN_COARSE_S, self.rep_time / 40) / self.resolution, 2.0)
+        fine = max(min(ALIGN_FINE_S, self.rep_time / 200) / self.resolution, 1.0)
+        try:
+            edge = rising_edge_position(hist, coarse, fine)
+        except ValueError:
+            edge = float("nan")
+        if not np.isfinite(edge):
+            raise ValueError(f"{self.filepath.stem}: no rising edge found in the decay of "
+                             f"detectors {pair[0]} and {pair[1]}, so the microtime gate has "
+                             "no zero.")
+        # Bin i holds the microtimes i ... i + 1: its value sits at i + 0.5.
+        return float(edge + 0.5)
+
+    def _check_gate(self, gate: Sequence[float]) -> tuple[float, float]:
+        """``(start, end)`` of a microtime gate in s, validated against the laser period."""
+        self._require_lifetime()
+        try:
+            start, end = (float(v) for v in gate)
+        except (TypeError, ValueError):
+            raise ValueError("gate must be a pair (start, end) in seconds.") from None
+        if not (np.isfinite(start) and np.isfinite(end)) or end <= start:
+            raise ValueError("The gate must end after it starts (finite times in s).")
+        if end - start > self.rep_time * (1 + 1e-9):
+            raise ValueError(f"The gate ({(end - start) * 1e9:.4g} ns) is longer than the "
+                             f"laser period ({self.rep_time * 1e9:.4g} ns).")
+        return start, end
+
+    def _gate_micro(self, indices: np.ndarray, edge: float) -> np.ndarray:
+        """Microtime of the photons ``indices`` after the rising edge ``edge``, in lifetime bins.
+
+        Wrapped into ``[-GATE_LEAD, period - GATE_LEAD)`` of the period, so
+        photons just before the edge get small negative times.
+        """
+        period_units = float(self.rep_time / self.resolution)
+        lead = GATE_LEAD * period_units
+        micro = self._all_raw_dtime[indices].astype(float) + 0.5 - edge
+        return np.mod(micro + lead, period_units) - lead
+
+    def _gate_keep(self, rel: np.ndarray, gate: tuple[float, float]) -> np.ndarray:
+        """Which photons (microtimes ``rel`` after the edge, lifetime bins) lie in ``gate``.
+
+        Circular over the laser period, so a gate may cross the end of the
+        period (or start before the edge) and still keeps a single window.
+        """
+        period_units = float(self.rep_time / self.resolution)
+        start, end = (g / self.resolution for g in gate)
+        return np.mod(rel - start, period_units) < (end - start)
+
+    def _gate_decay(self, rel: np.ndarray) -> dict[str, np.ndarray]:
+        """Histogram of the microtimes ``rel`` (lifetime bins) against the time after the edge."""
+        period_units = float(self.rep_time / self.resolution)
+        lead = GATE_LEAD * period_units
+        n_bins = int(np.ceil(period_units - 1e-9))
+        bins = np.clip(np.floor(rel + lead).astype(np.int64), 0, n_bins - 1)
+        counts = np.bincount(bins, minlength=n_bins).astype(float)
+        return {"x": (np.arange(n_bins) + 0.5 - lead) * self.resolution, "y": counts}
+
+    def _gate_window(self, width: float, delay: float, lag_bin: float, period: float) -> float:
+        """Default peak half-width for gated photons: every same-pulse pair, no more.
+
+        Two photons of one gate of width ``width`` differ by less than
+        ``width``, so the centre peak lies within ``delay ± width``; two lag
+        bins absorb the binning. Never wider than half a period.
+        """
+        return float(min(period / 2.0, width + abs(delay) + 2.0 * lag_bin))
+
     def g2(self, roi: dict[str, float] | None = None, *,
            x_min: float | None = None, x_max: float | None = None,
            y_min: float | None = None, y_max: float | None = None,
            bintime: float = 50e-3, channels: Sequence[int] = (1, 2),
            max_lag: float | None = None, lag_bin: float | None = None,
            period: float | None = None, delay: float | None = None,
-           window: float | None = None,
+           window: float | None = None, gate: Sequence[float] | None = None,
            progress: Callable[[int, int], Any] | None = None) -> Signal:
         """Second-order correlation ``g2(τ)`` between two detectors (antibunching).
 
@@ -1366,8 +1512,18 @@ class PTU:
             a period. ``meta["delay_from"]`` says which.
         window :
             Half-width in s of the area around each peak (pulsed; default half
-            a period) or around ``delay`` (continuous; default half a lag
+            a period, with a ``gate`` the gate width plus ``|delay|`` and two
+            lag bins) or around ``delay`` (continuous; default half a lag
             bin, i.e. the bin at ``delay``).
+        gate :
+            Microtime gate ``(start, end)`` in s: only photons that arrive
+            between ``start`` and ``end`` after the rising edge of the decay
+            are correlated, on both detectors. The edge is the half-height
+            point of the rise of the summed decay of the two detectors over
+            the whole file, so photons in the first half of the rise have
+            negative times: start an early gate before 0 (e.g. -0.5 ns).
+            The gate is circular over the laser period and at most one
+            period long. Needs photons with lifetimes. ``None``: all photons.
         progress :
             Optional callback ``progress(done, total)``; raise from it to
             cancel.
@@ -1384,8 +1540,13 @@ class PTU:
             ``side_areas``, ``mean_side_area``, ``n_side_peaks``;
             ``"continuous"``: mean normalised ``g2`` within ``window`` of
             ``delay``), ``period``, ``delay``, ``window``, ``lag_bin``,
-            ``max_lag``, ``photons`` per detector, ``rates`` (counts/s),
-            ``duration``, ``selected_bins``, ``roi`` and ``bintime``.
+            ``max_lag``, ``photons`` per detector (after the gate), ``rates``
+            (counts/s), ``duration``, ``selected_bins``, ``roi``, ``bintime``
+            and ``gate`` (``None`` or ``(start, end)`` in s). With a gate
+            also ``gate_edge`` (the rising edge in s after the laser pulse),
+            ``photons_ungated`` per detector and ``decay`` (``{"x", "y"}``:
+            the decay of the selected photons of both detectors before the
+            gate, against the time after the edge in s).
 
         Notes
         -----
@@ -1393,53 +1554,31 @@ class PTU:
         straddle the edge of a selected bin into an unselected one are lost;
         this removes about ``max_lag / bintime`` of the coincidences at the
         edges and is negligible for bins much longer than the lags.
+
+        Gating keeps the ratio of the peak areas meaningful: centre and side
+        peaks are built from the same gated photons. Early gates select the
+        fast multi-exciton (biexciton) photons of a quantum dot, late gates
+        mostly the exciton; see :meth:`g2_gate_scan`.
         """
         self._require_pulsed()
-        pair = self._detector_list(channels)
-        if len(pair) != 2 or pair[0] == pair[1]:
-            raise ValueError("channels must name two different detectors, e.g. (1, 2).")
-        # Unit of the arrival times: the time tag (T2) or the lifetime bin (T3,
-        # whose times are pulse number x period + delay, see photon_times).
-        tick = float(self.timetag_resolution if self.measurement_mode == "T2"
-                     else self.resolution)
-        if period is None and self.has_lifetime and np.isfinite(self.rep_time):
-            period = float(self.rep_time)
-        if period is not None and (not np.isfinite(period) or period <= 0):
-            raise ValueError("period must be a positive number of seconds or None.")
-        if max_lag is None:
-            max_lag = 5.5 * period if period is not None else 500e-9
-        if lag_bin is None:
-            lag_bin = period / 200.0 if period is not None else 1e-9
-        if not np.isfinite(max_lag) or max_lag <= 0 or not np.isfinite(lag_bin) or lag_bin <= 0:
-            raise ValueError("max_lag and lag_bin must be positive numbers of seconds.")
-        width = max(int(round(lag_bin / tick)), 1)
-
-        # Time bins of the selection, on the trace of both detectors.
-        if roi is not None:
-            x_min, x_max = roi.get("x_min"), roi.get("x_max")
-            y_min, y_max = roi.get("y_min"), roi.get("y_max")
-        trace = self.detector_trace(bintime, pair)
-        left = np.asarray(trace.x, dtype=float)
-        durations = np.asarray(trace.meta["bin_durations"], dtype=float)
-        counts = np.asarray(trace.y, dtype=float)
-        xmn = 0.0 if x_min is None else float(x_min)
-        xmx = np.inf if x_max is None else float(x_max)
-        ymn = -np.inf if y_min is None else float(y_min)
-        ymx = np.inf if y_max is None else float(y_max)
-        selected = ((left + durations > xmn) & (left < xmx)
-                    & (counts >= ymn) & (counts < ymx))
-        if not selected.any():
-            raise ValueError("The selected region contains no time bins.")
-        duration = float(durations[selected].sum())
-
-        streams = []
-        for channel in pair:
-            times = self.photon_times(channel)
-            index = np.minimum((times / bintime).astype(np.int64), selected.size - 1)
-            streams.append(np.rint(times[selected[index]] / tick).astype(np.int64))
+        pair = self._g2_pair(channels)
+        tick, period, max_lag, width = self._g2_lags(period, max_lag, lag_bin)
+        indices, times, duration, n_selected, bounds = self._g2_region(
+            pair, bintime, roi, x_min, x_max, y_min, y_max)
+        gate_meta: dict[str, Any] = {"gate": None}
+        if gate is not None:
+            gate = self._check_gate(gate)
+            edge = self._gate_edge(pair)
+            rel = [self._gate_micro(idx, edge) for idx in indices]
+            gate_meta = {"gate": gate, "gate_edge": edge * self.resolution,
+                         "photons_ungated": {c: int(idx.size) for c, idx in zip(pair, indices)},
+                         "decay": self._gate_decay(np.concatenate(rel))}
+            indices = [idx[self._gate_keep(r, gate)] for idx, r in zip(indices, rel)]
+        streams = [np.rint(times[idx] / tick).astype(np.int64) for idx in indices]
         n_a, n_b = (int(s.size) for s in streams)
         if n_a == 0 or n_b == 0:
-            raise ValueError("One of the detectors has no photons in the selected region.")
+            raise ValueError("One of the detectors has no photons in the selected region"
+                             + (" and gate." if gate is not None else "."))
         lag_ticks, coincidences = photon_correlation(
             streams[0], streams[1], max_lag / tick, width, progress=progress)
         lags = lag_ticks * tick
@@ -1448,14 +1587,11 @@ class PTU:
 
         result: dict[str, Any]
         if period is not None:
-            delay_from = "given" if delay is not None else "peak comb"
-            if delay is None and self.has_lifetime:
-                # The rising edges of the two decays give the delay far more
-                # precisely than the coincidence comb (all photons instead of
-                # pairs); after the detector alignment it is about zero.
-                delay = self._decay_delay(pair[0], pair[1])
-                if delay is not None:
-                    delay_from = "decay histograms"
+            delay, delay_from = self._g2_delay(pair, delay)
+            if gate is not None and window is None:
+                if delay is None:
+                    delay, delay_from = peak_delay(lags, coincidences, period), "peak comb"
+                window = self._gate_window(gate[1] - gate[0], delay, width * tick, period)
             result = pulsed_g2_zero(lags, coincidences, period, delay=delay, window=window)
             result["method"] = "pulsed"
             result["delay_from"] = delay_from
@@ -1471,19 +1607,158 @@ class PTU:
                       "g2_0_err": value / np.sqrt(total) if total > 0
                       else 1.0 / (expected * inside.sum()),
                       "delay": centre, "window": half}
-        bounds = {"x_min": x_min, "x_max": x_max, "y_min": y_min, "y_max": y_max}
         meta = {**result, "g2": g2, "expected_per_bin": float(expected),
                 "period": period, "lag_bin": width * tick, "max_lag": float(lags[-1]),
                 "channels": pair, "photons": {pair[0]: n_a, pair[1]: n_b},
                 "rates": {pair[0]: n_a / duration, pair[1]: n_b / duration},
-                "duration": duration, "selected_bins": int(selected.sum()),
-                "roi": bounds, "bintime": float(bintime), **self._alignment_report()}
+                "duration": duration, "selected_bins": n_selected,
+                "roi": bounds, "bintime": float(bintime), **gate_meta,
+                **self._alignment_report()}
+        gated = ("" if gate is None else
+                 f", gate {gate[0] * 1e9:.4g} to {gate[1] * 1e9:.4g} ns after the rise")
         print(f"{self.filepath.stem}: g2 of detectors {pair[0]} and {pair[1]} from "
-              f"{n_a} + {n_b} photons in {duration:.4g} s: g2(0) = {result['g2_0']:.3f} "
-              f"± {result['g2_0_err']:.3f} ({result['method']}).")
+              f"{n_a} + {n_b} photons in {duration:.4g} s{gated}: g2(0) = "
+              f"{result['g2_0']:.3f} ± {result['g2_0_err']:.3f} ({result['method']}).")
         return Signal(lags, coincidences.astype(float),
                       label=f"{self.filepath.stem} g2 ({pair[0]}×{pair[1]})",
                       units={"x": "s", "y": "coincidences"}, meta=meta)
+
+    def _g2_delay(self, pair: list[int], delay: float | None) -> tuple[float | None, str]:
+        """Centre-peak delay of a pulsed correlation: given, from the decays, or ``None``."""
+        if delay is not None:
+            return float(delay), "given"
+        if self.has_lifetime:
+            # The rising edges of the two decays give the delay far more
+            # precisely than the coincidence comb (all photons instead of
+            # pairs); after the detector alignment it is about zero.
+            found = self._decay_delay(pair[0], pair[1])
+            if found is not None:
+                return found, "decay histograms"
+        return None, "peak comb"
+
+    def g2_gate_scan(self, roi: dict[str, float] | None = None, *,
+                     x_min: float | None = None, x_max: float | None = None,
+                     y_min: float | None = None, y_max: float | None = None,
+                     bintime: float = 50e-3, channels: Sequence[int] = (1, 2),
+                     width: float = 1e-9, step: float | None = None,
+                     start: float = -1e-9, stop: float | None = None,
+                     max_lag: float | None = None, lag_bin: float | None = None,
+                     delay: float | None = None, window: float | None = None,
+                     progress: Callable[[int, int], Any] | None = None) -> Signal:
+        """Pulsed ``g2(0)`` of photons in a microtime gate that slides along the decay.
+
+        For each gate ``[s, s + width)`` (``s`` from ``start`` in steps of
+        ``step``, the last gate ending at or before ``stop``) the photons of
+        both detectors that arrive in the gate after the rising edge of the
+        decay are correlated, exactly as ``g2(..., gate=(s, s + width))``. For
+        a quantum dot ``g2(0)`` is high in the first nanoseconds, where the
+        fast multi-exciton (biexciton) photons arrive, and falls towards 0 in
+        the tail, where the exciton emits alone: a direct picture of how much
+        multi-exciton emission survives Auger recombination.
+
+        Parameters
+        ----------
+        roi, x_min, x_max, y_min, y_max, bintime, channels :
+            The photons used, as for :meth:`g2`.
+        width :
+            Width of each gate in s.
+        step :
+            Distance between the starts of neighbouring gates in s. Default:
+            ``width`` (gates side by side); smaller steps overlap.
+        start :
+            Start of the first gate in s after the rising edge (half-height
+            point of the rise); the default -1 ns includes the whole rise.
+        stop :
+            Latest end of a gate in s after the edge. Default: ``start`` plus
+            one laser period.
+        max_lag, lag_bin, delay :
+            As for :meth:`g2` (pulsed, with the laser period of the file).
+            The delay is found once for all gates.
+        window :
+            Half-width of the peak areas in s. Default: ``width`` plus
+            ``|delay|`` and two lag bins (all same-pulse pairs of one gate).
+        progress :
+            Optional callback ``progress(done, total)`` over the gates; raise
+            from it to cancel.
+
+        Returns
+        -------
+        Signal
+            ``x``: centre of each gate (s after the edge), ``y``: its
+            ``g2(0)`` (``nan`` where the side peaks are empty). ``meta``
+            holds ``g2_0_err``, ``gate_starts``, ``gate_ends``, ``photons``
+            (``{detector: array}`` per gate), ``centre_areas``,
+            ``mean_side_areas``, ``width``, ``step``, ``gate_edge``,
+            ``decay`` (as in :meth:`g2`), ``period``, ``delay``,
+            ``delay_from``, ``window``, ``lag_bin``, ``max_lag``,
+            ``channels``, ``photons_ungated``, ``duration``,
+            ``selected_bins``, ``roi`` and ``bintime``.
+        """
+        self._require_pulsed()
+        self._require_lifetime()
+        pair = self._g2_pair(channels)
+        tick, period, max_lag, lag_width = self._g2_lags(None, max_lag, lag_bin)
+        if not np.isfinite(width) or width <= 0:
+            raise ValueError("width must be a positive number of seconds.")
+        step = width if step is None else float(step)
+        if not np.isfinite(step) or step <= 0:
+            raise ValueError("step must be a positive number of seconds.")
+        stop = start + period if stop is None else float(stop)
+        self._check_gate((start, start + width))
+        n_gates = int(np.floor((stop - start - width) / step + 1e-9)) + 1
+        if not np.isfinite(stop) or n_gates < 1:
+            raise ValueError("stop must leave room for at least one gate after start.")
+        starts = start + step * np.arange(n_gates)
+        indices, times, duration, n_selected, bounds = self._g2_region(
+            pair, bintime, roi, x_min, x_max, y_min, y_max)
+        edge = self._gate_edge(pair)
+        rel = [self._gate_micro(idx, edge) for idx in indices]
+        streams = [np.rint(times[idx] / tick).astype(np.int64) for idx in indices]
+        delay, delay_from = self._g2_delay(pair, delay)
+        if delay is None:
+            lags, counts = photon_correlation(streams[0], streams[1], max_lag / tick,
+                                              lag_width)
+            delay, delay_from = peak_delay(lags * tick, counts, period), "peak comb"
+        if window is None:
+            window = self._gate_window(width, delay, lag_width * tick, period)
+
+        values = np.full(n_gates, np.nan)
+        errors = np.full(n_gates, np.nan)
+        centres = np.zeros(n_gates)
+        sides = np.zeros(n_gates)
+        photons = {c: np.zeros(n_gates, dtype=np.int64) for c in pair}
+        for k, s in enumerate(starts):
+            if progress is not None:
+                progress(k, n_gates)
+            gated = [st[self._gate_keep(r, (s, s + width))] for st, r in zip(streams, rel)]
+            for c, g in zip(pair, gated):
+                photons[c][k] = g.size
+            if gated[0].size == 0 or gated[1].size == 0:
+                continue
+            lags, counts = photon_correlation(gated[0], gated[1], max_lag / tick, lag_width)
+            try:
+                out = pulsed_g2_zero(lags * tick, counts, period, delay=delay, window=window)
+            except ValueError:
+                continue                                    # empty side peaks
+            values[k], errors[k] = out["g2_0"], out["g2_0_err"]
+            centres[k], sides[k] = out["centre_area"], out["mean_side_area"]
+        if progress is not None:
+            progress(n_gates, n_gates)
+        meta = {"g2_0_err": errors, "gate_starts": starts, "gate_ends": starts + width,
+                "photons": photons, "centre_areas": centres, "mean_side_areas": sides,
+                "width": float(width), "step": float(step), "gate_edge": edge * self.resolution,
+                "decay": self._gate_decay(np.concatenate(rel)), "period": period,
+                "delay": float(delay), "delay_from": delay_from, "window": float(window),
+                "lag_bin": lag_width * tick, "max_lag": float(max_lag), "channels": pair,
+                "photons_ungated": {c: int(idx.size) for c, idx in zip(pair, indices)},
+                "duration": duration, "selected_bins": n_selected, "roi": bounds,
+                "bintime": float(bintime), **self._alignment_report()}
+        print(f"{self.filepath.stem}: g2(0) of detectors {pair[0]} and {pair[1]} in "
+              f"{n_gates} gates of {width * 1e9:.4g} ns from {start * 1e9:.4g} ns after the "
+              f"rise.")
+        return Signal(starts + width / 2.0, values,
+                      label=f"{self.filepath.stem} g2(0) vs gate ({pair[0]}×{pair[1]})",
+                      units={"x": "s", "y": ""}, meta=meta)
 
     def set_lifetime_shift(self, shift: float | str | None) -> float:
         """Circularly shift every photon's lifetime (micro) time to earlier times.

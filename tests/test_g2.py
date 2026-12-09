@@ -7,6 +7,7 @@ from ptu_writer import (
     GENERIC_T3,
     PICOHARP_T2,
     antibunching_events,
+    cascade_events,
     encode_t2,
     encode_t3,
     t3_photon_events,
@@ -214,3 +215,119 @@ def test_g2_rejects_bad_channels(tmp_path):
         p.g2(channels=(1, 3))
     with pytest.raises(ValueError, match="two different"):
         p.g2(channels=(1, 1))
+
+
+# ------------------------------------------------------------ microtime gate
+def _cascade_t3(tmp_path, seed=31, **kwargs):
+    """T3 file of a saturated quantum dot whose biexciton emits now and then."""
+    rng = np.random.default_rng(seed)
+    # an 8 ns exciton: its side peaks hardly reach the centre window (±50 ns)
+    kwargs = {"n_pulses": 150000, "p_x": 0.9, "p_xx": 0.1, "tau_x": 800.0, **kwargs}
+    ticks = cascade_events(rng, period=PERIOD, **kwargs)
+    path = write_ptu(tmp_path / "cascade.ptu",
+                     encode_t3(t3_photon_events(ticks, PERIOD), "generic"),
+                     record_type=GENERIC_T3, global_resolution=PERIOD * TICK, resolution=TICK,
+                     acquisition_ms=int(np.ceil(kwargs["n_pulses"] * PERIOD * TICK * 1e3)),
+                     sync_rate=int(round(1 / (PERIOD * TICK))))
+    return PTU(path)
+
+
+def test_gate_separates_early_biexciton_from_late_exciton_photons(tmp_path):
+    p = _cascade_t3(tmp_path)
+    whole = p.g2().meta
+    assert whole["gate"] is None and "decay" not in whole
+    # 2 p_x p_xx / (p_x (1 + p_xx))^2 for photons of the whole decay
+    assert whole["g2_0"] == pytest.approx(0.184, abs=0.03)
+    early = p.g2(gate=(-0.5e-9, 1.5e-9)).meta
+    late = p.g2(gate=(5e-9, 60e-9)).meta
+    assert early["g2_0"] > 2 * whole["g2_0"]                    # the fast biexciton photons
+    assert late["g2_0"] < 0.05                                   # the exciton alone
+    # the zero is the rising edge (10 ns after the pulse here), the decay peaks just after it
+    assert early["gate"] == (-0.5e-9, 1.5e-9)
+    assert early["gate_edge"] == pytest.approx(10e-9, abs=0.3e-9)
+    decay = early["decay"]
+    assert decay["x"][np.argmax(decay["y"])] == pytest.approx(0.0, abs=0.5e-9)
+    assert decay["y"].sum() == sum(early["photons_ungated"].values())
+    # only gated photons are counted and normalised
+    assert early["photons_ungated"] == whole["photons"]
+    assert all(early["photons"][c] < whole["photons"][c] for c in (1, 2))
+    # default window: every pair of one gate (width + |delay| + 2 lag bins), at most P/2
+    assert early["window"] == pytest.approx(2e-9 + abs(early["delay"]) + 2 * early["lag_bin"])
+    assert late["window"] == pytest.approx(PERIOD * TICK / 2)
+    assert p.g2(gate=(-0.5e-9, 1.5e-9), window=10e-9).meta["window"] == 10e-9
+    # the lifetime analysis state is untouched
+    assert p.selected_channels is None and p._tt_cache == {}
+
+
+def test_full_period_gate_equals_no_gate_and_gates_wrap(tmp_path):
+    p = _cascade_t3(tmp_path, n_pulses=50000)
+    whole = p.g2()
+    full = p.g2(gate=(-10e-9, 90e-9))
+    np.testing.assert_array_equal(full.y, whole.y)
+    assert full.meta["g2_0"] == whole.meta["g2_0"]
+    # a gate across the end of the period is one window: (80 ... 90) + (-10 ... 20) ns
+    # of the microtimes after the edge, which run from -10 to 90 ns (the decay axis)
+    meta = p.g2(gate=(80e-9, 120e-9)).meta
+    x, y = meta["decay"]["x"], meta["decay"]["y"]
+    inside = (x >= 80e-9) | (x < 20e-9)
+    assert x[0] == pytest.approx(-10e-9, abs=0.1e-9) and x[-1] < 90e-9
+    assert sum(meta["photons"].values()) == y[inside].sum()
+    assert 0 < y[x >= 80e-9].sum()                               # both parts hold photons
+
+
+def test_gate_is_validated_and_needs_lifetimes(tmp_path):
+    p = _cascade_t3(tmp_path, n_pulses=20000)
+    with pytest.raises(ValueError, match="end after it starts"):
+        p.g2(gate=(2e-9, 1e-9))
+    with pytest.raises(ValueError, match="longer than the laser period"):
+        p.g2(gate=(0.0, 150e-9))
+    with pytest.raises(ValueError, match="pair"):
+        p.g2(gate=(1e-9,))
+    rng = np.random.default_rng(32)
+    events, _ = antibunching_events(rng, period=PERIOD, n_pulses=20000, sync=False)
+    path = write_ptu(tmp_path / "ph.ptu", encode_t2(events, "picoharp"),
+                     record_type=PICOHARP_T2, global_resolution=TICK, acquisition_ms=2)
+    with pytest.raises(ValueError, match="no lifetime"):
+        PTU(path).g2(period=PERIOD * TICK, gate=(0.0, 2e-9))
+
+
+def test_gate_works_on_t2_files_with_a_laser_sync(tmp_path):
+    rng = np.random.default_rng(33)
+    single, _ = _multiharp(tmp_path, rng, single=True, brightness=0.2, n_pulses=100000)
+    meta = single.g2(gate=(-0.5e-9, 10e-9)).meta
+    assert meta["method"] == "pulsed" and meta["g2_0"] < 0.1
+    assert meta["gate_edge"] == pytest.approx(10e-9, abs=0.5e-9)     # rise = 1000 ticks
+    assert all(meta["photons"][c] < meta["photons_ungated"][c] for c in (1, 2))
+
+
+def test_gate_scan_slides_the_gate_along_the_decay(tmp_path):
+    p = _cascade_t3(tmp_path)
+    calls = []
+    scan = p.g2_gate_scan(width=1e-9, start=-1e-9, stop=20e-9,
+                          progress=lambda d, t: calls.append((d, t)))
+    assert scan.x.size == 21 and calls[-1] == (21, 21)
+    np.testing.assert_allclose(scan.x, np.arange(21) * 1e-9 - 0.5e-9, atol=1e-15)
+    assert scan.units == {"x": "s", "y": ""}
+    meta = scan.meta
+    np.testing.assert_allclose(meta["gate_ends"] - meta["gate_starts"], 1e-9)
+    assert meta["window"] == pytest.approx(1e-9 + abs(meta["delay"]) + 2 * meta["lag_bin"])
+    # biexciton photons in the first nanoseconds, the exciton alone in the tail
+    whole = p.g2().meta["g2_0"]
+    assert np.nanmax(scan.y[1:3]) > 1.5 * whole
+    assert np.nanmean(scan.y[10:]) < 0.2 * whole
+    # every gate is the gated g2 with the same delay and window
+    one = p.g2(gate=(1e-9, 2e-9), delay=meta["delay"], window=meta["window"]).meta
+    assert scan.y[2] == pytest.approx(one["g2_0"])
+    assert meta["photons"][1][2] == one["photons"][1]
+    # overlapping gates, and stop defaults to one period
+    assert p.g2_gate_scan(width=2e-9, step=1e-9, stop=4e-9).x.size == 4
+    assert p.g2_gate_scan(width=10e-9).x.size == 10
+    with pytest.raises(ValueError, match="room for at least one gate"):
+        p.g2_gate_scan(width=5e-9, start=0.0, stop=2e-9)
+
+    def cancel(done, total):
+        if done == 3:
+            raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        p.g2_gate_scan(width=1e-9, progress=cancel)

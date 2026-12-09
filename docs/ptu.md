@@ -116,9 +116,6 @@ Notes:
 - Sync events that are not periodic (the sync input used for something else)
   are not taken as laser pulses; a warning says so and the file has no
   lifetimes.
-- T2 reading has been tested on synthetic files only. Check `ptu.rep_time`
-  and the lifetime histogram of your first real T2 file, in particular when
-  the MultiHarp used a sync divider.
 
 ## Detectors
 
@@ -915,15 +912,20 @@ the time trace of the lifetime analysis.
 | `lag_bin` | period / 200, else 1 ns | width of one lag bin (s), rounded to whole time tags (T3: whole lifetime bins) |
 | `period` | from the file | laser period (s) for the pulsed `g2(0)` (T3: header, T2: laser sync); `None` without a sync: continuous |
 | `delay` | automatic | lag of the centre peak (s): detector and cable delays. Pulsed: from the rising edges of the two detectors' decays when the file has lifetimes (about 0 after the [detector alignment](#aligning-the-detectors)), otherwise from the peak comb (all peaks folded onto one period, so it works even without a centre peak); continuous: 0. `meta["delay_from"]` says which |
-| `window` | half a period / half a lag bin | half-width of the area around each peak (pulsed) or around the delay (continuous) |
+| `window` | half a period / half a lag bin | half-width of the area around each peak (pulsed) or around the delay (continuous); with a `gate`: gate width + \|delay\| + 2 lag bins (at most half a period) |
+| `gate` | `None` | microtime gate `(start, end)` in s after the rising edge of the decay: only photons in it are correlated (see [Microtime gate](#microtime-gate-early-and-late-photons)) |
 | `progress` | `None` | callback `progress(done, total)`; raise from it to cancel |
 
 The result's `meta` holds `g2`, `g2_0`, `g2_0_err`, `method` (`"pulsed"` or
 `"continuous"`), `centre_area`, `side_areas` (`{k: area}` for the side
 peaks `k = ±1, ±2, …`), `mean_side_area`, `n_side_peaks`, `delay_from`
 (pulsed), `period`, `delay`, `window`, `lag_bin`, `max_lag`, `photons` and
-`rates` per detector, `duration`, `selected_bins`, `roi`, `bintime` and, if
-the detectors were aligned on opening, `detector_delays_ns`.
+`rates` per detector, `duration`, `selected_bins`, `roi`, `bintime`, `gate`
+(`None` without a gate) and, if the detectors were aligned on opening,
+`detector_delays_ns`. With a gate, `photons` and `rates` count the photons in
+the gate; `photons_ungated`, `gate_edge` (the rising edge in s after the laser
+pulse) and `decay` (`{"x", "y"}`: the decay of the selected photons of both
+detectors before gating, against the time after the edge in s) are added.
 
 **Why the delay comes from the decays.** The coincidence peaks of a pulsed
 correlogram are the cross-correlation of the two detectors' decays, so both
@@ -958,6 +960,76 @@ Notes:
 - T2 reading is so far tested on synthetic files only (see
   [Record formats](#record-formats-t3-and-t2)); g2 of T3 files was checked
   on MultiHarp 150 recordings.
+
+### Microtime gate: early and late photons
+
+At high excitation a quantum dot holds several excitons after a pulse. They
+recombine in a cascade (biexciton → exciton → ground state), but Auger
+recombination quenches most multi-exciton states, so the biexciton emits
+rarely and fast (tens of ps to a few ns), the exciton later. In the pulsed
+`g2(0)` only pulses that give two photons count, so `g2(0)` is set by the
+biexciton quantum yield relative to the exciton, `η_XX/η_X`, not by the
+power:
+
+- at low power `g2(0) ≈ η_XX/η_X`;
+- in saturation (`⟨N⟩ ≫ 1`) `g2(0) ≈ 2 (η_XX/η_X) / (1 + η_XX/η_X)²`, about
+  twice the low-power value for a weak biexciton.
+
+A single dot with strong Auger recombination therefore stays well below 0.5
+even far above saturation; only several independent emitters (or a weak
+Auger effect) bring `g2(0)` towards 1. The microtime gate shows where the
+pairs come from: `gate=(start, end)` correlates only photons that arrive
+between `start` and `end` (s) after the rising edge of the decay, on both
+detectors.
+
+```python
+early = ptu.g2(roi, gate=(-0.5e-9, 2e-9))      # the fast biexciton photons: higher g2(0)
+late = ptu.g2(roi, gate=(10e-9, 60e-9))        # the exciton alone: g2(0) near 0
+scan = ptu.g2_gate_scan(roi, width=2e-9, start=-1e-9, stop=40e-9)
+# scan.x: gate centre (s after the edge), scan.y: g2(0), scan.meta["g2_0_err"]: errors
+```
+
+- **Zero of the gate.** The rising edge is the half-height point of the
+  rise of the summed decay of both detectors over the whole file (the same
+  for every region), so a gate means the same in every ROI of e.g. a power
+  sweep. Half of the rise lies before it: start an early gate a little
+  before 0 (−0.5 ns is a good start for an instrument response of a few
+  hundred ps). Each photon is gated on its own (aligned) delay, so a
+  remaining delay of a few ps between the detectors does not matter.
+- **Peak window.** Two photons of one gate differ by less than its width,
+  so by default the peak areas are the gate width plus `|delay|` and two
+  lag bins wide. That holds every pair of the gate and leaves out most of
+  the background between the peaks. Pass `window=` to change it.
+- **Normalisation.** Centre and side peaks are built from the same gated
+  photons, so their ratio stays a proper `g2(0)`; the gate only changes
+  which photons take part.
+- **Statistics.** Both photons of a pair must fall into the gate, so the
+  coincidences drop with the square of the share of photons kept. Narrow
+  gates need long measurements; check `g2_0_err`. A gate with no
+  coincidences in the centre peak gives `g2(0) = 0` with a zero error,
+  which only means "no pair seen".
+- **Wrapping.** The gate is circular over one laser period (at most one
+  period long), so a gate across the end of the period is a single window.
+- Gates need photons with lifetimes (T3 files, T2 files with the laser
+  sync).
+
+`g2_gate_scan` slides a gate of `width` from `start` in steps of `step`
+(default: the width, gates side by side; smaller steps overlap) until a gate
+would end after `stop` (default: one period after `start`). It takes the
+photons (`roi`, `x_min`, …, `bintime`, `channels`) and `max_lag`, `lag_bin`,
+`delay`, `window` like `g2`; the delay is found once for all gates. Its
+`meta` holds `g2_0_err`, `gate_starts`, `gate_ends`, `photons` (per detector
+and gate), `centre_areas`, `mean_side_areas`, `width`, `step`, `window`,
+`delay`, `gate_edge`, `decay` and the region information. For a quantum dot
+`g2(0)` is highest in the first nanoseconds and falls to about 0 in the
+tail.
+
+**Long decays and the default window.** Without a gate, the peak windows are
+half a period wide. If the decay lasts tens of ns, the tails of the side
+peaks reach into the centre window and raise `g2(0)` somewhat (a quantum
+dot with decays of about 20 ns at a 100 ns period: 0.16 with ±50 ns, 0.09
+with ±10 ns). A narrower `window` of a few lifetimes, or a gate, avoids
+this.
 
 The pair counting and `g2(0)` are also available on their own, for arrays
 of integer time tags: `photon_correlation(a, b, max_lag, bin_width)`,

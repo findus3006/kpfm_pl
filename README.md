@@ -111,6 +111,8 @@ ptu.set_channels(2)                  # analyse detector 2 only (None = all, summ
 t1, t2 = ptu.photon_times(1), ptu.photon_times(2)   # photon arrival times in s
 g2 = ptu.g2(channels=(1, 2))         # T2/T3: second-order correlation (antibunching)
 print(g2.meta["g2_0"], g2.meta["g2_0_err"])         # < 0.5: a single emitter
+early = ptu.g2(gate=(-0.5e-9, 2e-9))  # only photons 0.5 ns before to 2 ns after the rising edge
+scan = ptu.g2_gate_scan(width=1e-9)  # Signal: g2(0) against the position of a sliding gate
 
 lt = ptu.lifetime_trace(bintime=0.5, n_exp=1)  # Signal: fitted lifetime (ns) per time bin
 arrival = ptu.arrival_time_trace(bintime=0.5)  # Signal: lifetime from the mean arrival time (no fit)
@@ -249,7 +251,7 @@ Runnable scripts in [`examples/`](examples) use the sample files in
 | Script | What it shows |
 |--------|---------------|
 | [`example_ptu.py`](examples/example_ptu.py) | Time trace with laser markers, thresholding and a two-exponential lifetime fit |
-| [`example_g2.py`](examples/example_g2.py) | Two APDs of a MultiHarp T3 file: detector alignment on opening and the antibunching g2(0) |
+| [`example_g2.py`](examples/example_g2.py) | Two APDs of a MultiHarp T3 file: detector alignment on opening, the antibunching g2(0), microtime gate and gate scan |
 | [`example_flid.py`](examples/example_flid.py) | Draw regions on a time trace and compare their FLIDs (interactive) |
 | [`example_correlate.py`](examples/example_correlate.py) | Align a marker-based `.ptu` with a Zurich `.txt` using `Match` |
 | [`example_correlate_legacy.py`](examples/example_correlate_legacy.py) | The same for a legacy `.ptu` without markers (`laser_pulse=False`) |

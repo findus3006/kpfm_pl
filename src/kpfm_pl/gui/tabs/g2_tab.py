@@ -27,6 +27,8 @@ class G2Tab(BaseTab):
         super().__init__(ctx, parent)
         self.trace = None                     # (Signal, G2TraceParams) of the detector trace
         self.result: model.G2Result | model.G2MultiResult | None = None
+        # What the 'Decay & gate' plot shows: the gated g2 results or a gate scan.
+        self.gate_view: list[model.G2Result] | model.G2ScanResult | None = None
 
         self.add_hint(
             "Second-order correlation g2(τ) of two detectors behind a beam splitter "
@@ -38,22 +40,29 @@ class G2Tab(BaseTab):
             "on the trace (left-drag draws a box) or copied from 'PL lifetime', or each "
             "ROI (one correlogram per ROI).\n"
             "3. Compute g2. With a laser period (from the sync or entered) g2(0) is the "
-            "centre-peak area over the mean side-peak area.")
+            "centre-peak area over the mean side-peak area.\n"
+            "4. Optional: a microtime gate correlates only photons in a time window after "
+            "the rising edge of the decay (early: biexciton, late: exciton); the gate scan "
+            "slides a narrow gate along the decay and plots g2(0) against its position.")
 
         self.plots = QTabWidget()
         self.trace_plot = PlotPanel(ctx, navigation="minimal")
         self.g2_plot = PlotPanel(ctx)
+        self.gate_plot = PlotPanel(ctx)
 
         self._build_file_group()
         self._build_trace_group()
         self._build_roi_group()
         self._build_g2_group()
+        self._build_scan_group()
 
         self.plots.addTab(self.trace_plot, "Detector trace && ROIs")
         self.plots.addTab(self.g2_plot, "g2")
+        self.plots.addTab(self.gate_plot, "Decay && gate")
         self.content_layout.addWidget(self.plots)
         self.trace_plot.set_export_provider(self._trace_payload)
         self.g2_plot.set_export_provider(self._g2_payload)
+        self.gate_plot.set_export_provider(self._gate_payload)
         self.on_file_changed("ptu", ctx.state.ptu)
 
     # ------------------------------------------------------------- controls
@@ -145,7 +154,25 @@ class G2Tab(BaseTab):
                              minimum=1e-3, maximum=1e6, step=1, decimals=3, suffix=" ns",
                              tooltip="Half-width of the area around each peak. Automatic: "
                                      "half a period, so every coincidence counts (pulsed), "
-                                     "or the lag bin at the delay (continuous).")
+                                     "or the lag bin at the delay (continuous). With a "
+                                     "gate: the gate width plus |delay| and two lag bins, "
+                                     "which holds every pair of the gate.")
+        f.add_heading("Microtime gate")
+        f.add_bool("gate", "Gate", False, text="only photons in the gate",
+                   tooltip="Correlate only photons that arrive in a time window after the "
+                           "rising edge of the decay, on both detectors. Early gates pick "
+                           "the fast biexciton photons of a quantum dot, late gates the "
+                           "exciton alone. Needs a file with lifetimes.")
+        f.add_float("gate_start_ns", "  From", -0.5, minimum=-1e4, maximum=1e4, step=0.5,
+                    decimals=3, suffix=" ns",
+                    tooltip="Start of the gate after the rising edge. The edge is the "
+                            "half-height point of the rise of the summed decay of both "
+                            "detectors (whole file), so the first half of the rise lies "
+                            "before 0: start an early gate a little before it.")
+        f.add_float("gate_end_ns", "  To", 2.0, minimum=-1e4, maximum=1e4, step=0.5,
+                    decimals=3, suffix=" ns",
+                    tooltip="End of the gate after the rising edge (at most one laser "
+                            "period after its start; the gate wraps around the period).")
         f.add_choice("plot", "Plot", _PLOT_KINDS, "counts",
                      tooltip="Coincidences per lag bin, or normalised to uncorrelated "
                              "light (N_A N_B Δτ / T).")
@@ -161,12 +188,41 @@ class G2Tab(BaseTab):
         self.result_table.setMinimumHeight(220)
         layout.addWidget(self.result_table)
 
+    def _build_scan_group(self) -> None:
+        layout = self.add_group("Gate scan", collapsible=True)
+        hint = QLabel("g2(0) of a narrow gate that slides along the decay, for the photons "
+                      "and lag settings chosen above (gate settings above are not used).")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: palette(placeholder-text);")
+        layout.addWidget(hint)
+        f = self.scan_form = ParamForm()
+        f.add_float("width_ns", "Gate width", 1.0, minimum=1e-3, maximum=1e4, step=0.5,
+                    decimals=3, suffix=" ns",
+                    tooltip="Width of each gate. Narrow gates resolve the decay but hold "
+                            "few coincidences (both photons must fall into the gate).")
+        f.add_optional_float("step_ns", "Step", None, default=0.5, minimum=1e-3, maximum=1e4,
+                             step=0.5, decimals=3, suffix=" ns", auto_text="gate width",
+                             tooltip="Distance between neighbouring gates. Automatic: the "
+                                     "gate width (side by side); smaller steps overlap.")
+        f.add_float("start_ns", "From", -1.0, minimum=-1e4, maximum=1e4, step=0.5,
+                    decimals=3, suffix=" ns",
+                    tooltip="Start of the first gate after the rising edge (half-height "
+                            "point of the rise); -1 ns includes the whole rise.")
+        f.add_optional_float("stop_ns", "To", None, default=30.0, minimum=-1e4, maximum=1e5,
+                             step=1, decimals=3, suffix=" ns", auto_text="one period",
+                             tooltip="Latest end of a gate after the rising edge. Automatic: "
+                                     "one laser period after the start.")
+        layout.addWidget(f)
+        self.scan_button = self.add_button(layout, "Scan gate", self.run_scan, primary=True)
+
     def _update_g2_fields(self) -> None:
         region = self.g2_form.value("region") or "all"
         window = region in ("all", "on")
         self.g2_form.set_row_visible("on_percent", region == "on")
         for key in ("tstart", "tend"):
             self.g2_form.set_row_visible(key, window)
+        for key in ("gate_start_ns", "gate_end_ns"):
+            self.g2_form.set_row_visible(key, bool(self.g2_form.value("gate")))
         if self.result is not None and self.sender() is self.g2_form:
             self._draw_g2()
         self._draw_trace()
@@ -221,15 +277,18 @@ class G2Tab(BaseTab):
     def _handle(self):
         return self.ctx.state.ptu
 
+    def scan_params(self) -> model.G2ScanParams:
+        return model.G2ScanParams(**self.scan_form.values())
+
     def _set_enabled(self, enabled: bool) -> None:
         for widget in (self.trace_button, self.g2_button, self.roi_editor.add_button,
-                       self.copy_button):
+                       self.copy_button, self.scan_button):
             widget.setEnabled(enabled)
 
     def on_file_changed(self, kind: str, handle) -> None:
         if kind != "ptu":
             return
-        self.trace = self.result = None
+        self.trace = self.result = self.gate_view = None
         self._reset_table()
         self.roi_editor.detach()
         self.roi_editor.set_rois([])
@@ -245,11 +304,12 @@ class G2Tab(BaseTab):
         reason = model.unavailable_reason(handle)
         if reason is not None:
             self._set_enabled(False)
-            for panel in (self.trace_plot, self.g2_plot):
+            for panel in (self.trace_plot, self.g2_plot, self.gate_plot):
                 panel.show_message(reason)
             return
         self._set_enabled(True)
         self.g2_plot.show_message("Press 'Compute g2' to correlate the two detectors.")
+        self.gate_plot.show_message(self._NO_GATE)
         self.update_trace()
 
     def update_trace(self) -> None:
@@ -293,11 +353,71 @@ class G2Tab(BaseTab):
                      self._g2_done, disable=[self.g2_button, self.trace_button],
                      cancellable=True)
 
+    _NO_GATE = ("Tick 'Gate' and compute g2, or press 'Scan gate', to see the decay of "
+                "the correlated photons with the gate.")
+
+    def run_scan(self) -> None:
+        handle = self._handle()
+        if handle is None or model.unavailable_reason(handle) is not None:
+            return
+        try:
+            trace_params, params, scan = self.trace_params(), self.g2_params(), self.scan_params()
+            params.validate()
+            scan.validate()
+        except ValueError as exc:
+            self.ctx.log.warning(str(exc))
+            return
+        rois = list(self.rois)
+        self.run_job(f"Gate scan of {handle.name}",
+                     lambda progress: model.compute_gate_scan(handle, trace_params, params,
+                                                              scan, rois, progress),
+                     self._scan_done,
+                     disable=[self.g2_button, self.trace_button, self.scan_button],
+                     cancellable=True)
+
+    def _scan_done(self, scan: model.G2ScanResult) -> None:
+        """One row per gate, one column per region; decay and g2(0) in 'Decay & gate'."""
+        for index, message in scan.skipped:
+            self.ctx.log.warning(f"ROI {index + 1} skipped: {message}")
+        meta = scan.results[0].signal.meta
+        self.ctx.log.info(f"Gate scan: {meta['gate_starts'].size} gates of "
+                          f"{meta['width'] * 1e9:.4g} ns in {len(scan.results)} region(s), "
+                          f"peak window ± {meta['window'] * 1e9:.3g} ns.")
+        self.gate_view = scan
+        rows = model.scan_rows(scan)
+        table = self.result_table
+        table.setColumnCount(1 + len(scan.results))
+        table.setHorizontalHeaderLabels(["Gate"] + [f"g2(0) {r.region_name}"
+                                                    for r in scan.results])
+        for c, result in enumerate(scan.results, start=1):
+            if result.roi_index is not None:
+                header = table.horizontalHeaderItem(c)
+                header.setForeground(QBrush(QColor(to_hex(roi_colour(result.roi_index)))))
+        table.setRowCount(len(rows))
+        for r, (label, values, tip) in enumerate(rows):
+            for c, text in enumerate([label, *values]):
+                item = QTableWidgetItem(text)
+                item.setToolTip(tip)
+                table.setItem(r, c, item)
+        table.resizeColumnsToContents()
+        self._draw_gate()
+        self.plots.setCurrentWidget(self.gate_plot)
+
+    def _set_gate_view(self, results: list[model.G2Result]) -> None:
+        """Show the decays of gated results in 'Decay & gate' (a message without a gate)."""
+        if results and results[0].signal.meta.get("gate") is not None:
+            self.gate_view = results
+            self._draw_gate()
+        else:
+            self.gate_view = None
+            self.gate_plot.show_message(self._NO_GATE)
+
     def _g2_done(self, result) -> None:
         if isinstance(result, model.G2MultiResult):
             self._multi_done(result)
             return
         self.result = result
+        self._set_gate_view([result])
         meta = result.signal.meta
         self.ctx.log.info(f"g2 ({result.region_name}): "
                           f"{model.g2_title(result).splitlines()[-1]}")
@@ -320,6 +440,7 @@ class G2Tab(BaseTab):
     def _multi_done(self, multi: model.G2MultiResult) -> None:
         """One column per ROI in the table, one curve per ROI in the plot."""
         self.result = multi
+        self._set_gate_view(multi.results)
         for index, message in multi.skipped:
             self.ctx.log.warning(f"ROI {index + 1} skipped: {message}")
         for result in multi.results:
@@ -453,6 +574,65 @@ class G2Tab(BaseTab):
         ax.legend(loc="upper right", fontsize="small")
         panel.draw()
 
+    def _region_colour(self, result: model.G2Result) -> str:
+        return "k" if result.roi_index is None else roi_colour(result.roi_index)
+
+    def _draw_decays(self, ax, results: list[model.G2Result]) -> None:
+        """Decays of the regions (before the gate) on a log scale, edge at 0."""
+        for result in results:
+            decay = result.signal.meta["decay"]
+            y = np.asarray(decay["y"], dtype=float)
+            ax.step(np.asarray(decay["x"]) * 1e9, np.where(y > 0, y, np.nan), where="mid",
+                    linewidth=0.8, color=self._region_colour(result),
+                    label=result.region_name)
+        ax.set_yscale("log")
+        ax.axvline(0.0, color="0.4", linestyle=":", linewidth=0.8, label="Rising edge")
+        ax.set_ylabel("Photons / bin")
+        ax.grid(True, alpha=0.3)
+
+    def _draw_gate(self) -> None:
+        view = self.gate_view
+        if view is None:
+            return
+        panel = self.gate_plot
+        panel.clear()
+        if isinstance(view, model.G2ScanResult):
+            top = panel.figure.add_subplot(2, 1, 1)
+            bottom = panel.figure.add_subplot(2, 1, 2, sharex=top)
+            self._draw_decays(top, view.results)
+            meta = view.results[0].signal.meta
+            top.axvspan(meta["gate_starts"][0] * 1e9, meta["gate_ends"][-1] * 1e9,
+                        color="tab:orange", alpha=0.1, label="Scanned")
+            top.set_title(model.scan_title(view), fontsize="medium")
+            top.legend(loc="upper right", fontsize="small")
+            for result in view.results:
+                s = result.signal
+                bottom.errorbar(np.asarray(s.x) * 1e9, s.y, yerr=s.meta["g2_0_err"],
+                                fmt="o-", markersize=3, linewidth=0.8, capsize=2,
+                                color=self._region_colour(result), label=result.region_name)
+            bottom.set_xlabel("Gate centre after the rising edge (ns)")
+            bottom.set_ylabel("g2(0)")
+            bottom.set_ylim(bottom=0)
+            bottom.grid(True, alpha=0.3)
+            if len(view.results) > 1:
+                bottom.legend(loc="upper right", fontsize="small")
+        else:
+            ax = panel.figure.add_subplot()
+            self._draw_decays(ax, view)
+            meta = view[0].signal.meta
+            gate = meta["gate"]
+            ax.axvspan(gate[0] * 1e9, gate[1] * 1e9, color="tab:red", alpha=0.15,
+                       label=f"Gate ({model.gate_text(gate)})")
+            ax.set_xlabel("Time after the rising edge (ns)")
+            values = ", ".join(
+                f"{r.region_name}: "
+                + model.format_uncertainty(r.signal.meta["g2_0"], r.signal.meta["g2_0_err"])
+                for r in view)
+            ax.set_title(f"Decay of the correlated photons (before the gate)\ng2(0) = "
+                         f"{values}", fontsize="medium")
+            ax.legend(loc="upper right", fontsize="small")
+        panel.draw()
+
     # --------------------------------------------------------------- export
     def _trace_payload(self):
         handle = self._handle()
@@ -466,3 +646,11 @@ class G2Tab(BaseTab):
         if isinstance(self.result, model.G2MultiResult):
             return model.multi_payload(self.result)
         return model.g2_payload(self.result)
+
+    def _gate_payload(self):
+        view = self.gate_view
+        if view is None:
+            return None
+        if isinstance(view, model.G2ScanResult):
+            return model.scan_payload(view)
+        return model.decay_payload(view)

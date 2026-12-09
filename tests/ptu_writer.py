@@ -180,6 +180,37 @@ def antibunching_events(rng, *, period=10000, n_pulses=200000, brightness=0.05,
     return events, {d: tick[detector == d] for d in (1, 2)}
 
 
+def cascade_events(rng, *, period=10000, n_pulses=400000, p_x=0.2, p_xx=0.5, tau_x=1500.0,
+                   tau_xx=50.0, rise=1000, irf=10.0):
+    """A quantum dot with a biexciton cascade on a 50/50 beam splitter (detectors 1, 2).
+
+    A laser pulse (every ``period`` ticks) excites the dot with probability
+    ``p_x``; of those, a share ``p_xx`` holds a biexciton that first emits a
+    fast photon (``tau_xx`` ticks after ``rise``) and then the exciton photon
+    (``tau_x`` later). Otherwise only the exciton emits (``tau_x`` after
+    ``rise``). Photons arrive with a Gaussian jitter ``irf`` and go to either
+    detector at random. Returns ``{1: ticks, 2: ticks}`` (sorted, one photon per
+    tick and detector), e.g. for :func:`t3_photon_events`.
+    """
+    excited = np.flatnonzero(rng.random(n_pulses) < p_x)
+    biexciton = rng.random(excited.size) < p_xx
+    start = excited * period + rise
+    xx = start[biexciton] + rng.exponential(tau_xx, int(biexciton.sum()))
+    x = np.where(biexciton, 0.0, start.astype(float))
+    x[biexciton] = xx
+    x = x + rng.exponential(tau_x, excited.size)
+    tick = np.concatenate((xx, x))
+    tick = np.floor(tick + rng.normal(0.0, irf, tick.size)).astype(np.int64)
+    detector = rng.integers(1, 3, tick.size)
+    order = np.argsort(tick, kind="stable")
+    tick, detector = tick[order], detector[order]
+    ticks = {}
+    for d in (1, 2):
+        t = tick[detector == d]
+        ticks[d] = t[np.concatenate(([True], np.diff(t) > 0))]
+    return ticks
+
+
 def t3_photon_events(ticks, period):
     """T3 events ``(nsync, "photon", detector, dtime)`` of photons given as time tags.
 
