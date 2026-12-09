@@ -81,6 +81,18 @@ def test_pulsed_g2_zero_from_peak_areas():
         pulsed_g2_zero(lags, counts, 100.0, window=60.0)
 
 
+def test_pulsed_g2_zero_error_is_poisson_and_finite_for_an_empty_centre():
+    lags, counts = _comb(20.0, 100.0)
+    out = pulsed_g2_zero(lags, counts, 100.0, delay=12.0)
+    c, s = out["centre_area"], sum(out["side_areas"].values())
+    assert out["g2_0_err"] == pytest.approx(out["g2_0"] * np.sqrt(1 / c + 1 / s))
+    # no coincidence in the centre peak: one count's worth, not zero
+    lags, counts = _comb(0.0, 100.0, delay=12.0)
+    out = pulsed_g2_zero(lags, counts, 100.0, delay=12.0)
+    assert out["g2_0"] == pytest.approx(0.0, abs=1e-12)
+    assert out["g2_0_err"] == pytest.approx(1.0 / out["mean_side_area"])
+
+
 # ------------------------------------------------------------------ files
 def _multiharp(tmp_path, rng, name="mh.ptu", **kwargs):
     events, ticks = antibunching_events(rng, period=PERIOD, **kwargs)

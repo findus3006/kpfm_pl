@@ -693,7 +693,8 @@ def pulsed_g2_zero(lags: np.ndarray, counts: np.ndarray, period: float, *,
     Returns
     -------
     dict
-        ``g2_0`` and its Poisson error ``g2_0_err``, ``centre_area``,
+        ``g2_0`` and its Poisson error ``g2_0_err`` (an empty centre peak
+        counts as one coincidence: ``1 / mean_side_area``), ``centre_area``,
         ``side_areas`` (``{k: area}`` for ``k = ±1, ±2, ...``),
         ``mean_side_area``, ``n_side_peaks``, ``delay`` and ``window``.
     """
@@ -734,7 +735,10 @@ def pulsed_g2_zero(lags: np.ndarray, counts: np.ndarray, period: float, *,
     if mean_side <= 0:
         raise ValueError("The side peaks hold no coincidences, so g2(0) is undefined.")
     g2 = centre_area / mean_side
-    error = g2 * np.sqrt(1.0 / max(centre_area, 1.0) + 1.0 / sum(side.values()))
+    # Poisson errors of the centre and side areas: (σ/g2)² = 1/c + 1/S. An empty
+    # centre peak counts as one coincidence, so g2(0) = 0 gets the error 1/mean
+    # side area (the resolution of the measurement) instead of 0.
+    error = np.sqrt(max(centre_area, 1.0) + centre_area ** 2 / sum(side.values())) / mean_side
     return {"g2_0": float(g2), "g2_0_err": float(error), "centre_area": centre_area,
             "side_areas": dict(sorted(side.items())), "mean_side_area": mean_side,
             "n_side_peaks": len(side), "delay": float(delay), "window": float(window)}

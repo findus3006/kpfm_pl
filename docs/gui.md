@@ -328,7 +328,8 @@ start with the full name of the source file.
 
 The second-order correlation g2(τ) of two detectors behind a beam splitter,
 to show that the light comes from a single emitter (see
-[ptu.md](ptu.md#second-order-correlation-g2-antibunching) for the method). It
+[ptu.md](ptu.md#second-order-correlation-g2-antibunching) for the method and
+[g2_antibunching.md](g2_antibunching.md) for the physics). It
 works on the PTU file loaded in *PL lifetime*, a **T2 or T3 file** with
 photons on at least two detectors; otherwise the tab says why and stays
 disabled. For a T3 file the photon arrival times are the laser pulse number

@@ -9,7 +9,8 @@ or `Image` (maps) objects, ready for matplotlib; fits return a dictionary.
 This manual is organised by task. The method behind the lifetime fits (fit
 window, statistics, background, mean lifetimes, number of components) is
 explained in [lifetime_fitting.md](lifetime_fitting.md), the fit with a
-measured instrument response in [irf_reconvolution.md](irf_reconvolution.md).
+measured instrument response in [irf_reconvolution.md](irf_reconvolution.md),
+and photon correlation (g2) in [g2_antibunching.md](g2_antibunching.md).
 A runnable example is [`examples/example_ptu.py`](../examples/example_ptu.py)
 with `ptu_test2_LaserPulse(...).ptu` from the `Test data/` folder.
 
@@ -819,7 +820,9 @@ sharp = flid_map(lt, sigma=0, **ranges)            # no smoothing, no new fits
 With a 50/50 beam splitter in front of two detectors (Hanbury Brown–Twiss
 setup) the correlation of their photon streams shows whether the light
 comes from a single quantum emitter. A single emitter cannot emit two photons
-at once, so coincidences at zero delay are missing: **antibunching**.
+at once, so coincidences at zero delay are missing: **antibunching**. What
+g2 means, what raises `g2(0)` and how multi-excitons show in it is explained
+in [g2_antibunching.md](g2_antibunching.md).
 
 ```python
 ptu = PTU("emitter.ptu")           # T2 or T3 file, detectors on channels 1 and 2
@@ -879,7 +882,8 @@ sync of a T2 file (MultiHarp, channel 0). A T2 file without a sync
 (PicoHarp 300 T2) needs `period=` in s. Every side
 peak whose whole window lies inside the lag range is used (with the default
 `max_lag` of 5.5 periods: five on each side). The error is the Poisson error
-of the areas.
+of the areas; an empty centre peak counts as one coincidence, so `g2(0) = 0`
+gets the error 1 / mean side-peak area instead of 0.
 
 **g2(0) with continuous excitation.** Without a period the correlogram has no
 peaks; `g2(0)` is the normalised `g2` at the delay (the lag bin there, or the
@@ -977,7 +981,9 @@ power:
 
 A single dot with strong Auger recombination therefore stays well below 0.5
 even far above saturation; only several independent emitters (or a weak
-Auger effect) bring `g2(0)` towards 1. The microtime gate shows where the
+Auger effect) bring `g2(0)` towards 1 (see
+[g2_antibunching.md, section 6](g2_antibunching.md#6-quantum-dots-multi-excitons-auger-recombination-and-the-gate)).
+The microtime gate shows where the
 pairs come from: `gate=(start, end)` correlates only photons that arrive
 between `start` and `end` (s) after the rising edge of the decay, on both
 detectors.
@@ -1006,8 +1012,8 @@ scan = ptu.g2_gate_scan(roi, width=2e-9, start=-1e-9, stop=40e-9)
 - **Statistics.** Both photons of a pair must fall into the gate, so the
   coincidences drop with the square of the share of photons kept. Narrow
   gates need long measurements; check `g2_0_err`. A gate with no
-  coincidences in the centre peak gives `g2(0) = 0` with a zero error,
-  which only means "no pair seen".
+  coincidences in the centre peak gives `g2(0) = 0` with the error of one
+  coincidence (1 / mean side-peak area), the resolution of that gate.
 - **Wrapping.** The gate is circular over one laser period (at most one
   period long), so a gate across the end of the period is a single window.
 - Gates need photons with lifetimes (T3 files, T2 files with the laser
