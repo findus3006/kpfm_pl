@@ -21,6 +21,7 @@ from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
     QTableWidget,
     QTableWidgetItem,
@@ -33,6 +34,7 @@ from ..canvas import PlotPanel
 from ..fit_options import FitOptionsDialog, describe_options
 from ..forms import ParamForm
 from ..models import flid as flid_model
+from ..models import files as files_model
 from ..models import g2 as g2_model
 from ..models import ptu as model
 from .base import BaseTab
@@ -202,6 +204,8 @@ class PTUTab(BaseTab):
         self.irf = None                        # LoadedFile of the IRF recording
         self._span = None
         self._hist_ax = None
+        self._trace_ax = None
+        self._cut_artists: list = []     # cut line + shading on the trace
         # Chosen window triggers survive a new file, whose list is still empty.
         self._chosen_triggers: dict[str, int | None] = {"start_trigger": None,
                                                         "end_trigger": None}
@@ -293,6 +297,126 @@ class PTUTab(BaseTab):
         layout.addWidget(self.shift_label)
         self._applied_shift = None
         self._update_shift_fields()
+        self._build_cut(layout)
+
+    def _build_cut(self, layout) -> None:
+        """Cutting off the end of the file (e.g. dark counts after the experiment)."""
+        f = self.cut_form = ParamForm()
+        f.add_heading("Cut the file", tooltip="Save a copy of the file that ends earlier, "
+                      "e.g. without the dark counts recorded after the experiment ended. "
+                      "The original file is not changed; the copy is opened afterwards.")
+        f.add_float("t_end", "Keep until", 0.0, maximum=1e9, step=1.0, decimals=1,
+                    suffix=" s",
+                    tooltip="Everything recorded up to this time is copied unchanged "
+                            "(photons, markers, lifetimes, times); later records are left "
+                            "out. Shown on the time trace as a dashed line, with the part "
+                            "that is cut away shaded.")
+        f.add_float("margin", "Dark kept after", 60.0, maximum=1e6, step=10.0,
+                    decimals=1, suffix=" s",
+                    tooltip="Used by 'Suggest end': how much of the dark counts after the "
+                            "end of the emission is kept, e.g. as a dark-count reference.")
+        f.changed.connect(self._draw_cut)
+        layout.addWidget(f)
+        row = QHBoxLayout()
+        self.cut_suggest_button = self.add_button(
+            row, "Suggest end", self.suggest_cut,
+            tooltip="Find where the emission ends for good: the last stretch whose count "
+                    "rate is clearly above the dark level at the end of the file (all "
+                    "detectors). 'Keep until' is set to that time plus 'Dark kept after' "
+                    "emission'.")
+        self.cut_save_button = self.add_button(
+            row, "Save cut file…", self.save_cut,
+            tooltip="Write the records up to 'Keep until' to a new .ptu file (the header "
+                    "is corrected for the shorter length) and open it.")
+        layout.addLayout(row)
+        self.cut_label = self._small("")
+        layout.addWidget(self.cut_label)
+
+    def suggest_cut(self) -> None:
+        """Find the end of the emission in the background and propose a cut."""
+        handle = self._handle()
+        if handle is None:
+            return
+        margin = self.cut_form.value("margin")
+
+        def done(suggestion: model.CutSuggestion) -> None:
+            if self._handle() is not handle:
+                return
+            self.cut_form.set_value("t_end", suggestion.t_end)
+            self.cut_label.setText(model.cut_text(suggestion))
+            self.ctx.log.info(f"{handle.name}: {model.cut_text(suggestion)}")
+
+        self.run_job(f"Finding the end of the emission in {handle.name}",
+                     lambda progress: model.suggest_cut(handle, margin), done,
+                     disable=[self.cut_suggest_button, self.cut_save_button])
+
+    def save_cut(self) -> None:
+        """Ask where to save the shortened copy, write it and open it."""
+        handle = self._handle()
+        if handle is None:
+            return
+        t_end = self.cut_form.value("t_end")
+        total = handle.reader.acquisition_time
+        if t_end >= total:
+            self.cut_label.setText(f"'Keep until' ({t_end:g} s) is not before the end of "
+                                   f"the measurement ({total:g} s): nothing to cut. Press "
+                                   "'Suggest end' or enter an earlier time.")
+            return
+        path = self.ctx.save_file_dialog("Save cut PTU file", str(model.cut_name(handle)),
+                                         files_model.KINDS["ptu"])
+        if not path:
+            return
+        if Path(path).resolve() == handle.path.resolve():
+            self.cut_label.setText("The cut file cannot replace the open file: choose "
+                                   "another name.")
+            return
+
+        def done(info: dict) -> None:
+            self.ctx.log.info(
+                f"Saved {Path(info['path']).name}: {info['records']} of "
+                f"{info['records_total']} records, up to {info['t_end']:g} s of "
+                f"{info['acquisition_time']:g} s.")
+            self.ctx.load_file("ptu", info["path"])
+
+        self.run_job(f"Cutting {handle.name}",
+                     lambda progress: model.cut_file(handle, path, t_end, progress), done,
+                     disable=[self.cut_suggest_button, self.cut_save_button],
+                     cancellable=True)
+
+    def _fill_cut(self, handle) -> None:
+        """Reset the cut controls for a new file (keep until: the whole file)."""
+        usable = handle is not None and not handle.reader.is_cw
+        total = handle.reader.acquisition_time if usable else 0.0
+        self.cut_form.fields["t_end"].setMaximum(max(total, 0.0))
+        self.cut_form.set_value("t_end", total)
+        self.cut_label.setText("")
+        for button in (self.cut_suggest_button, self.cut_save_button):
+            button.setEnabled(usable)
+
+    def _draw_cut(self) -> None:
+        """Show 'Keep until' on the time trace: dashed line, cut part shaded."""
+        ax, handle = self._trace_ax, self._handle()
+        live = ax is not None and ax in self.trace_plot.figure.axes
+        if live:
+            for artist in self._cut_artists:
+                artist.remove()
+        self._cut_artists = []
+        if not live or handle is None:
+            return
+        t_end = self.cut_form.value("t_end")
+        total = handle.reader.acquisition_time
+        if t_end < total:
+            limits = ax.get_xlim()
+            trans = blended_transform_factory(ax.transData, ax.transAxes)
+            self._cut_artists = [
+                ax.axvspan(t_end, total, color="0.5", alpha=0.2, linewidth=0),
+                ax.axvline(t_end, color="tab:purple", linestyle="--", linewidth=1.0),
+                ax.text(t_end, 0.0, " cut ", transform=trans, color="tab:purple",
+                        va="bottom", ha="right", fontsize=8, fontweight="bold",
+                        clip_on=True),
+            ]
+            ax.set_xlim(limits)
+        self.trace_plot.canvas.draw_idle()
 
     def _build_alignment(self, layout) -> None:
         """Detector alignment of files with several detectors (applied by reloading)."""
@@ -1039,6 +1163,9 @@ class PTUTab(BaseTab):
         self._applied_channels = None
         self.info_label.setText("" if handle is None else model.describe_file(handle))
         self._fill_alignment(handle)
+        self._trace_ax = None
+        self._cut_artists = []
+        self._fill_cut(handle)
         self.shift_form.setEnabled(handle is None or handle.reader.has_lifetime)
         self.roi_editor.detach()
         self.roi_editor.set_rois([])
@@ -1475,6 +1602,9 @@ class PTUTab(BaseTab):
                      "Delete: remove selected", fontsize="medium")
         ax.grid(True, alpha=0.3)
         ax.legend(loc="upper right")
+        self._trace_ax = ax
+        self._cut_artists = []
+        self._draw_cut()
         panel.draw()
         self.roi_editor.attach(ax)
 

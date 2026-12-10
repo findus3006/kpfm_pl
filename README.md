@@ -120,6 +120,9 @@ flid = ptu.flid(bintime=0.05, n_exp=1)         # Image: occurrence over lifetime
 smoother = flid_map(lt, sigma=3)               # redraw a FLID map without fitting again
 # both accept progress=lambda done, total: ... to report (or cancel) the per-bin fits
 # For n_exp > 1 both use the intensity-weighted mean lifetime sum(A τ²) / sum(A τ).
+
+from kpfm_pl import cut_ptu
+cut_ptu("scan.ptu", "scan_cut.ptu", t_end=3120.0)  # new file: only the first 3120 s (e.g. no dark tail)
 ```
 
 `laser_triggers` reads the laser on/off markers that current recordings store

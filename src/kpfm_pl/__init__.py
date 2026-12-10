@@ -52,7 +52,7 @@ from .fitting import (
 from .io import pick_files, pick_folder, sort_measurement_files
 from .jpk import JPK
 from .match import Match
-from .ptu import PTU, flid_map
+from .ptu import PTU, cut_ptu, flid_map
 from .utils import (
     TriggerPoint,
     bin_average,
@@ -84,6 +84,7 @@ __all__ = [
     "Image",
     "PTU",
     "flid_map",
+    "cut_ptu",
     "Zurich",
     "JPK",
     "Match",

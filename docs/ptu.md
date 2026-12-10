@@ -66,6 +66,43 @@ What the file tells you after opening:
 into lifetime bins. The file opens with a notice, `is_cw` is `True` and every
 time-binned or lifetime analysis raises a clear error.
 
+### Cutting off the end of a recording
+
+A recording that kept running after the experiment ended (laser off, only
+dark counts left) can be shortened with `cut_ptu`. It writes a **new file**
+that holds every record up to a chosen time, unchanged, and nothing after it:
+
+```python
+from kpfm_pl import cut_ptu
+
+info = cut_ptu("sweep.ptu", "sweep_cut.ptu", t_end=3120.0)   # keep the first 3120 s
+print(info["records"], "of", info["records_total"], "records kept")
+```
+
+- Photons, markers and lifetimes before `t_end` are exactly those of the
+  original, and so are all times (the cut file starts at the same zero).
+- The header is copied, with the number of records, the acquisition time
+  (`acquisition_time` of the cut file is `t_end`) and the "stop after" time
+  set to the shorter length.
+- The original file is never changed; `cut_ptu` refuses to write onto it.
+- `t_end` is in seconds from the start of the measurement, as on the time
+  trace axis, and must lie before the end of the measurement. Leaving a
+  minute or so of dark counts after the end of the emission gives a
+  dark-count reference in the cut file.
+- Works for every record format (T3 and T2, all devices) and reads the file
+  in blocks, so it does not have to be opened with `PTU` first. A
+  `progress=lambda done, total: ...` callback reports the records read;
+  raising from it cancels, and no file is left behind.
+- Continuous-wave files have no time axis and cannot be cut by time.
+
+Only the end can be cut; the start of a file stays.
+
+The returned dictionary holds `path`, `t_end`, `records`, `records_total`,
+`last_record_time` (time of the last kept record) and `acquisition_time`
+(length of the original). In the GUI this is *Cut the file* in the File
+group of the *PL lifetime* tab, with an automatic suggestion where the
+emission ends ([gui.md](gui.md#opening-a-file)).
+
 ## Record formats (T3 and T2)
 
 The file header says how the photons were recorded; nothing has to be chosen

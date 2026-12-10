@@ -26,6 +26,7 @@ import numpy as np
 
 from ...core import Signal
 from ...fitting import MLEFallbackWarning
+from ...ptu import cut_ptu
 from ...utils import TriggerPoint, trigger_points
 from ..export import ExportPayload, build_metadata, describe_meta
 from .files import LoadedFile
@@ -51,6 +52,11 @@ __all__ = [
     "delays_text",
     "channel_options",
     "describe_file",
+    "CutSuggestion",
+    "suggest_cut",
+    "cut_name",
+    "cut_file",
+    "cut_text",
     "trigger_times",
     "trigger_options",
     "resolve_window",
@@ -548,6 +554,91 @@ def describe_file(handle: LoadedFile) -> str:
             parts.append("no laser pulses recorded: time traces and triggers only, "
                          "no lifetimes")
     return "; ".join(parts) + "."
+
+
+
+# ------------------------------------------------------------------ cutting the file
+#: Count-rate bins of the end-of-emission search: about this many over the
+#: file, but no shorter than 0.1 s and no longer than 10 s.
+CUT_BINS = 1000
+#: Share of the file (at least ``CUT_TAIL_MIN_BINS`` bins) at its end taken as
+#: the dark level; a dark tail must be longer than that to be found.
+CUT_TAIL = 0.05
+CUT_TAIL_MIN_BINS = 10
+#: A bin counts as emission above the dark level plus this many standard
+#: deviations of its Poisson noise.
+CUT_SIGMA = 5.0
+
+
+@dataclass
+class CutSuggestion:
+    """Where the emission of a file ends (``suggest_cut``).
+
+    ``emission_end`` is ``None`` when the file has no dark tail; ``t_end`` is
+    then the end of the measurement (nothing to cut).
+    """
+
+    emission_end: float | None
+    t_end: float
+    dark_rate: float            # counts per second in the dark tail
+    bintime: float
+    acquisition_time: float
+
+    @property
+    def can_cut(self) -> bool:
+        return self.t_end < self.acquisition_time
+
+
+def suggest_cut(handle: LoadedFile, margin: float = 60.0) -> CutSuggestion:
+    """Find where the emission ends for good and suggest a cut time.
+
+    The photons of all detectors are binned (about :data:`CUT_BINS` bins).
+    The median of the last :data:`CUT_TAIL` of the bins is the dark level;
+    the emission ends with the last bin above that level by
+    :data:`CUT_SIGMA` Poisson standard deviations. The suggested cut keeps
+    ``margin`` seconds of dark counts after it (useful as a dark reference).
+    Independent of the cached time trace and of the detector selection.
+    """
+    ptu = handle.reader
+    with handle.lock:
+        times = ptu.photon_times()
+    total = float(ptu.acquisition_time)
+    bintime = float(np.clip(total / CUT_BINS, 0.1, 10.0))
+    n_bins = int(total // bintime)
+    if n_bins < 2 * CUT_TAIL_MIN_BINS:
+        return CutSuggestion(None, total, float("nan"), bintime, total)
+    counts, edges = np.histogram(times, bins=n_bins, range=(0.0, n_bins * bintime))
+    n_tail = max(CUT_TAIL_MIN_BINS, int(round(CUT_TAIL * n_bins)))
+    dark = float(np.median(counts[-n_tail:]))
+    bright = np.flatnonzero(counts > dark + CUT_SIGMA * np.sqrt(max(dark, 1.0)))
+    if not bright.size or bright[-1] >= n_bins - n_tail:
+        return CutSuggestion(None, total, dark / bintime, bintime, total)
+    emission_end = float(edges[bright[-1] + 1])
+    t_end = min(emission_end + max(float(margin), 0.0), total)
+    return CutSuggestion(emission_end, t_end, dark / bintime, bintime, total)
+
+
+def cut_name(handle: LoadedFile) -> Path:
+    """Suggested path of the cut copy: ``<name>_cut.ptu`` next to the original."""
+    return handle.path.with_name(f"{handle.stem}_cut{handle.path.suffix}")
+
+
+def cut_file(handle: LoadedFile, path: str | Path, t_end: float,
+             progress: Callable[[int, int], Any] | None = None) -> dict[str, Any]:
+    """Write the records of the file up to ``t_end`` (s) to ``path`` (``cut_ptu``)."""
+    return cut_ptu(handle.path, path, t_end, progress=progress)
+
+
+def cut_text(suggestion: CutSuggestion) -> str:
+    """One line on a :class:`CutSuggestion` for the File group."""
+    if suggestion.emission_end is None:
+        return (f"No dark tail found (it has to cover more than the last "
+                f"{CUT_TAIL:.0%} of the file): nothing to cut. Enter 'Keep until' by hand "
+                "if needed.")
+    return (f"Emission ends at about {suggestion.emission_end:.1f} s "
+            f"(dark counts after it: {suggestion.dark_rate:.3g} cps, in "
+            f"{suggestion.bintime:.3g} s bins). Suggested: keep until "
+            f"{suggestion.t_end:.1f} s of {suggestion.acquisition_time:.1f} s.")
 
 
 # ------------------------------------------------------------------ time window

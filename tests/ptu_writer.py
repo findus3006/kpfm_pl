@@ -260,3 +260,26 @@ def delayed_decays(rng, *, period=20000, n_pulses=400000, n_photons=80000, tau=4
     t, detector = t[order], detector[order]
     events = [(int(x) // period, "photon", int(d), int(x) % period) for x, d in zip(t, detector)]
     return events, np.column_stack((t, detector))
+
+
+def bright_then_dark_t3(path: Path, rng, *, bright_s=6.0, total_s=20.0, rate=2000.0,
+                        dark_rate=2.0, period=1e-7, resolution=1e-10,
+                        markers=(1.0, 5.9)) -> Path:
+    """PicoHarp 300 T3 file: emission for ``bright_s``, then dark counts only.
+
+    Two detectors, markers (bits 4) at the ``markers`` times, the acquisition
+    time and a "stop after" tag set to ``total_s``.
+    """
+    n_bright = rng.poisson(rate * bright_s)
+    n_dark = rng.poisson(dark_rate * total_s)
+    times = np.concatenate((rng.uniform(0, bright_s, n_bright),
+                            rng.uniform(0, total_s, n_dark)))
+    sync = np.sort((times / period).astype(np.int64))
+    events = [(int(s), "photon", int(rng.integers(1, 3)), int(rng.integers(0, 900)))
+              for s in sync]
+    events += [(int(t / period), "marker", 4, 0) for t in markers]
+    events.sort(key=lambda event: event[0])
+    ms = int(round(total_s * 1e3))
+    return write_ptu(path, encode_t3(events, "picoharp"), record_type=PICOHARP_T3,
+                     global_resolution=period, resolution=resolution, acquisition_ms=ms,
+                     int_tags={("TTResult_StopAfter", -1): ms})

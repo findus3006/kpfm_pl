@@ -106,6 +106,34 @@ T2 mode, detectors) and, for several detectors, how they were aligned.
 Continuous-wave files have no lifetime information; the tab says so and
 disables the analysis.
 
+**Cut the file** saves a shorter copy of the file, e.g. without the dark
+counts recorded after the experiment ended (laser switched off, recording
+still running). Only the end is cut; the original file is not changed.
+
+- **Keep until** (s): everything recorded up to this time is copied
+  unchanged (photons, markers, lifetimes, times); later records are left
+  out. It starts at the full length of the file. Whenever it is shorter, the
+  time trace shows it as a dashed purple line marked *cut*, with the part
+  that would be cut away shaded grey.
+- **Suggest end** finds where the emission ends for good. The photons of all
+  detectors are binned (about 1000 bins over the file, 0.1–10 s each); the
+  dark level is the median of the last 5 % of the bins, and the emission
+  ends with the last bin that lies more than five Poisson standard
+  deviations above it. *Keep until* is set to that time plus **Dark kept
+  after** (default 60 s: that much of the dark counts stays in the cut file
+  as a dark-count reference),
+  and a line under the buttons reports the end of the emission and the dark
+  count rate. If the dark part does not cover more than the last 5 % of the
+  file, nothing is found and nothing is suggested; enter *Keep until* by hand
+  then.
+- **Save cut file…** asks where to save (suggested: `<name>_cut.ptu` next to
+  the original), writes the copy with a corrected header (number of records,
+  acquisition time) and opens it in the tab. It runs in the background and
+  can be cancelled. The open file itself cannot be overwritten.
+
+The sidecar files of the acquisition software (e.g. `_meta.json`) are not
+copied. See [ptu.md](ptu.md#cutting-off-the-end-of-a-recording).
+
 ### The time trace
 
 Photons per time bin. Set the *Bin time* and the window: *Start at* / *End

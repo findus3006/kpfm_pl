@@ -13,6 +13,7 @@ internal format as T3 files, so everything downstream works alike.
 
 from __future__ import annotations
 
+import os
 import struct
 import time as _time
 import warnings
@@ -45,7 +46,7 @@ from .utils import (
     trigger_points,
 )
 
-__all__ = ["PTU", "flid_map"]
+__all__ = ["PTU", "flid_map", "cut_ptu"]
 
 _WRAPAROUND = 65536
 #: Time-tag wraparound of the T2 records (PicoHarp 300; generic format V1, V2).
@@ -256,8 +257,10 @@ def _decode_records(raw: np.ndarray, mode: str, layout: str, version: int,
         (its sync number for T3, its time tag for T2, overflow corrected),
         ``dtime`` (T3 only: lifetime bin, else ``None``), ``marker_bits`` and
         ``marker_counter`` (the marker records), ``sync`` (T2, generic layout:
-        the time tags of the sync events) and ``overflow`` (the offset to
-        carry into the next block).
+        the time tags of the sync events), ``overflow`` (the offset to
+        carry into the next block), and per record of the block
+        ``record_counter`` (overflow corrected; meaningless for overflow
+        records) and ``record_overflow`` (``True`` for overflow records).
     """
     raw = np.asarray(raw, dtype=np.uint32)
     dtime = None
@@ -314,6 +317,8 @@ def _decode_records(raw: np.ndarray, mode: str, layout: str, version: int,
         "marker_counter": counter[is_marker],
         "sync": counter[is_sync],
         "overflow": int(overflow) + int(steps.sum()),
+        "record_counter": counter,
+        "record_overflow": is_overflow,
     }
 
 
@@ -3403,3 +3408,161 @@ class PTU:
             stacklevel=2,
         )
         return None
+
+
+# ---------------------------------------------------------------- cutting files
+def _scan_header(fh) -> tuple[dict[str, tuple[int, int, Any]], int]:
+    """Read a PTU header, keeping where every tag value sits in the file.
+
+    Returns ``{name: (value offset, tag type, value)}`` (names as in
+    :meth:`PTU.tags`) and the offset of the first record.
+    """
+    if PTU._read_exact(fh, 8, "magic").decode("utf-8", errors="replace").strip("\0") != "PQTTTR":
+        raise ValueError(f"{getattr(fh, 'name', 'file')} is not a valid PTU file.")
+    PTU._read_exact(fh, 8, "version")
+    tags: dict[str, tuple[int, int, Any]] = {}
+    while True:
+        ident = PTU._read_exact(fh, 32, "tag identifier").decode(
+            "utf-8", errors="replace").strip("\0")
+        idx = struct.unpack("<i", PTU._read_exact(fh, 4, "tag index"))[0]
+        typ = struct.unpack("<i", PTU._read_exact(fh, 4, "tag type"))[0]
+        name = f"{ident}({idx})" if idx > -1 else ident
+        offset = fh.tell()
+        tags[name] = (offset, typ, PTU._read_tag_value(fh, typ))
+        if ident == "Header_End":
+            return tags, fh.tell()
+
+
+def cut_ptu(src: str | Path, dst: str | Path, t_end: float, *,
+            progress: Callable[[int, int], Any] | None = None) -> dict[str, Any]:
+    """Write a copy of a PTU file that ends at ``t_end``.
+
+    Typical use: a recording that kept running after the experiment ended
+    (laser off, only dark counts left). Every record up to ``t_end`` is
+    copied unchanged, so photon, marker and lifetime data -- and all times --
+    are exactly those of the original; the later records are left out. The
+    header is copied too, with the number of records, the acquisition time
+    and the "stop after" time set to the shorter length. The original file is
+    not changed.
+
+    Works for every record format :class:`PTU` reads (T3 and T2), in blocks,
+    so the file does not have to fit into memory and need not be loaded
+    first.
+
+    Parameters
+    ----------
+    src :
+        The ``.ptu`` file to cut.
+    dst :
+        Where the shortened copy is written (overwritten if it exists). Must
+        not be ``src``.
+    t_end :
+        Time (s, from the start of the measurement as on a
+        :meth:`PTU.time_trace` axis) up to which the records are kept. Must
+        lie before the end of the measurement.
+    progress :
+        Optional callback ``progress(done, total)`` over the records; raise
+        from it to cancel (no file is left behind then).
+
+    Returns
+    -------
+    dict
+        ``path`` (the written file), ``t_end``, ``records`` (records kept),
+        ``records_total`` (records of the original), ``last_record_time``
+        (time of the last kept record, s) and ``acquisition_time`` (length
+        of the original measurement, s).
+
+    Raises
+    ------
+    ValueError
+        If ``dst`` is ``src``, ``t_end`` is not before the end of the
+        measurement or before the first record, or the file has no time axis
+        (continuous-wave T3 file).
+    """
+    src, dst = Path(src), Path(dst)
+    if src.resolve() == dst.resolve():
+        raise ValueError("cut_ptu writes a new file: choose a destination other than "
+                         f"{src.name}.")
+    t_end = float(t_end)
+    if not np.isfinite(t_end) or t_end <= 0:
+        raise ValueError(f"t_end must be a positive time in s, got {t_end!r}.")
+    with open(src, "rb") as fh:
+        tags, data_start = _scan_header(fh)
+
+        def value(name: str, default: Any = None) -> Any:
+            return tags[name][2] if name in tags else default
+
+        record_type = int(value("TTResultFormat_TTTRRecType", _DEFAULT_RECORD_TYPE)) & 0xFFFFFFFF
+        if record_type not in RECORD_TYPES:
+            raise ValueError(f"{src}: unsupported TTTR record type 0x{record_type:08X}.")
+        if int(value("TTResultFormat_BitsPerRecord", 32)) != 32:
+            raise ValueError(f"{src}: only 32-bit records can be cut.")
+        mode, layout, version, _ = RECORD_TYPES[record_type]
+        unit = float(value("MeasDesc_GlobalResolution", float("nan")))
+        if not np.isfinite(unit) or unit <= 0:
+            raise ValueError(f"{src.name}: no time axis (continuous-wave file); it cannot "
+                             "be cut by time.")
+        acquisition = float(value("MeasDesc_AcquisitionTime")) * 1e-3
+        if t_end >= acquisition:
+            raise ValueError(f"t_end = {t_end:g} s is not before the end of the measurement "
+                             f"({acquisition:g} s): nothing to cut.")
+        declared = int(value("TTResult_NumberOfRecords"))
+        end = fh.seek(0, 2)
+        fh.seek(data_start)
+        n_records = max(0, min(declared, (end - data_start) // 4))
+        if n_records < declared:
+            warnings.warn(f"{src.stem}: file ended earlier than expected ({declared} "
+                          "records declared in header).", RuntimeWarning, stacklevel=2)
+
+        limit = t_end / unit                    # in counter units (syncs or time tags)
+        tmp = dst.with_name(dst.name + ".part")
+        n_keep, last, overflow = 0, None, 0
+        try:
+            with open(tmp, "wb") as out:
+                fh.seek(0)
+                out.write(PTU._read_exact(fh, data_start, "header"))
+                for begin in range(0, n_records, _CHUNK_RECORDS):
+                    count = min(_CHUNK_RECORDS, n_records - begin)
+                    raw = np.frombuffer(PTU._read_exact(fh, 4 * count, "records"), dtype="<u4")
+                    part = _decode_records(raw, mode, layout, version, overflow)
+                    overflow = part["overflow"]
+                    counter = part["record_counter"]
+                    event = ~part["record_overflow"]
+                    inside = np.flatnonzero(event & (counter <= limit))
+                    beyond = bool(np.any(event & (counter > limit)))
+                    # Event times only grow, so the kept records are a prefix up
+                    # to the last event before t_end. Whole blocks are written
+                    # (overflow records at a block end belong to later events)
+                    # and the file is truncated to that prefix at the end.
+                    if inside.size:
+                        n_keep = begin + int(inside[-1]) + 1
+                        last = int(counter[inside[-1]])
+                    out.write(raw.tobytes())
+                    if progress is not None:
+                        progress(begin + count, n_records)
+                    if beyond:
+                        break
+                if n_keep == 0:
+                    raise ValueError(f"No record of {src.name} lies before t_end = "
+                                     f"{t_end:g} s.")
+                out.truncate(data_start + 4 * n_keep)
+                patches = {"TTResult_NumberOfRecords": n_keep,
+                           "MeasDesc_AcquisitionTime": t_end * 1e3,
+                           "TTResult_StopAfter": t_end * 1e3}
+                for name, new in patches.items():
+                    if name not in tags:
+                        continue
+                    offset, typ, _ = tags[name]
+                    out.seek(offset)
+                    if typ == _TAG_TYPES["Float8"]:
+                        out.write(struct.pack("<d", float(new)))
+                    else:
+                        out.write(struct.pack("<q", int(round(new))))
+            if progress is not None:
+                progress(n_records, n_records)
+            os.replace(tmp, dst)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    return {"path": dst, "t_end": t_end, "records": n_keep, "records_total": n_records,
+            "last_record_time": last * unit, "acquisition_time": acquisition}
