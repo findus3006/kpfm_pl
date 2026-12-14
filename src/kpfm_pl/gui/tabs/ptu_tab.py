@@ -765,12 +765,18 @@ class PTUTab(BaseTab):
                                      "so they can be compared directly. Lifetimes outside "
                                      "are dropped.\nUnchecked: every map spans its own "
                                      "data (maps are then not comparable).")
-        f.add_optional_float("intensity_max", "Counts to", None, default=1000.0,
-                             maximum=1e9, step=10, decimals=1, auto_text="trace maximum",
-                             tooltip="Upper edge of the counts axis of all maps (starts "
-                                     "at 0), at the trace's bin time; maps with an "
-                                     "automatic bin time scale it along.\nUnchecked: "
-                                     "maximum of the time trace + 1.")
+        f.add_choice("intensity_scale", "Counts axis", flid_model.INTENSITY_SCALES, "trace",
+                     tooltip="Upper end of the counts axis (it starts at 0).\n"
+                             "Trace maximum: maximum of the time trace + 1, shared by all "
+                             "maps, so they can be compared directly.\n"
+                             "Maximum of each ROI: every map spans up to the highest count "
+                             "of its own time bins + 1, so a dim ROI fills its map (maps "
+                             "are then not comparable on the counts axis).\n"
+                             "Manual: the value of 'Counts to'.")
+        f.add_float("intensity_max", "Counts to", 1000.0, minimum=1.0, maximum=1e9, step=10,
+                    decimals=1,
+                    tooltip="Upper edge of the counts axis of all maps, at the trace's "
+                            "bin time; maps with an automatic bin time scale it along.")
         f.add_int("lifetime_bins", "Lifetime bins", 100, minimum=1, maximum=1024,
                   tooltip="Number of histogram bins along the lifetime axis.")
         f.add_int("intensity_bins", "Count bins", 100, minimum=1, maximum=1024,
@@ -1016,6 +1022,7 @@ class PTUTab(BaseTab):
         f.set_row_visible("end", mode == "manual")
         f.set_row_visible("prerise", method != "mean_arrival")
         f.set_row_visible("prerise_gap", method != "mean_arrival" and bool(f.value("prerise")))
+        f.set_row_visible("intensity_max", f.value("intensity_scale") == "manual")
 
     def _flid_form_changed(self) -> None:
         """Map settings redraw the FLIDs at once; other settings need 'Compute FLIDs'."""

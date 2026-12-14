@@ -42,6 +42,7 @@ __all__ = [
     "compute_flids",
     "remap_flids",
     "count_check_text",
+    "entry_count_max",
     "flid_payload",
     "overview_figure_info",
     "bin_fits_payload",
@@ -51,9 +52,13 @@ __all__ = [
 METHODS = (("fit", "Fit (per bin)"), ("mean_arrival", "Mean arrival time (no fit)"),
            ("both", "Both, side by side"))
 METHOD_NAMES = {"fit": "Fit", "mean_arrival": "Mean arrival"}
+#: Upper end of the counts axis: the time-trace maximum (shared by all maps), the
+#: maximum of every map's own time bins, or a value entered by the user.
+INTENSITY_SCALES = (("trace", "Trace maximum (shared)"), ("roi", "Maximum of each ROI"),
+                    ("manual", "Manual"))
 #: :class:`FlidParams` fields that only change the maps, not the per-bin lifetimes.
 MAP_FIELDS = ("lifetime_bins", "intensity_bins", "sigma", "lifetime_min", "lifetime_max",
-              "intensity_max")
+              "intensity_scale", "intensity_max")
 
 
 @dataclass
@@ -61,9 +66,13 @@ class FlidParams:
     """Arguments of ``PTU.flid`` as entered in the GUI.
 
     ``lifetime_max=None`` lets every map span its own data (maps are then not
-    directly comparable). ``intensity_max=None`` uses ``(0, trace max + 1)``,
-    shared by all maps; with the automatic bin time it is scaled per map by
-    its bin time.
+    directly comparable). The counts axis starts at 0 and ends, depending on
+    ``intensity_scale``, at the trace maximum + 1 (``"trace"``, shared by all
+    maps), at the highest count of the time bins shown in each map + 1
+    (``"roi"``, see :meth:`FlidResult.entry_intensity_range`; maps are then not
+    directly comparable) or at ``intensity_max`` (``"manual"``). The shared
+    ranges are scaled per map by its bin time when the automatic bin time
+    changes it.
 
     ``region`` chooses what is mapped: ``"each"`` (one map per ROI, or the
     :func:`default_roi` fallback without ROIs), ``"window"`` (one map of the
@@ -88,6 +97,7 @@ class FlidParams:
     sigma: float = 1.5
     lifetime_min: float = 0.0
     lifetime_max: float | None = 20.0
+    intensity_scale: str = "trace"
     intensity_max: float | None = None
     mode: str = "fraction"
     fraction: float = 0.95
@@ -113,8 +123,22 @@ class FlidParams:
         return float(self.lifetime_min), float(self.lifetime_max)
 
     def intensity_range(self, trace: Signal) -> tuple[float, float]:
+        """The shared counts range at the trace's bin time.
+
+        With ``intensity_scale="roi"`` every map uses its own range instead
+        (:meth:`FlidResult.entry_intensity_range`); this one is then only
+        reported in the metadata.
+        """
+        scales = [key for key, _ in INTENSITY_SCALES]
+        if self.intensity_scale not in scales:
+            raise ValueError(f"Unknown counts axis {self.intensity_scale!r}; "
+                             f"use one of {scales}.")
+        if self.intensity_scale == "manual":
+            if not self.intensity_max or self.intensity_max <= 0:
+                raise ValueError("The manual counts-axis maximum must be larger than 0.")
+            return 0.0, float(self.intensity_max)
         top = float(np.max(trace.y)) + 1.0 if len(trace) else 1.0
-        return 0.0, float(self.intensity_max) if self.intensity_max else top
+        return 0.0, top
 
     def window_kwargs(self) -> dict[str, Any]:
         """Fit-window arguments; ``exclude_seam`` (the backend default) only when off."""
@@ -209,9 +233,36 @@ class FlidResult:
         return f"ROI {entry.index + 1}"
 
     def entry_intensity_range(self, entry: FlidEntry) -> tuple[float, float]:
-        """The shared counts range, scaled to the bin time of ``entry``."""
+        """Counts range of the maps of ``entry``.
+
+        ``intensity_scale="roi"``: 0 to the highest count of the time bins
+        that enter its maps (those with a lifetime, over all methods, so the
+        fitted and the mean-arrival map of one ROI share the axis) + 1, at the
+        entry's own bin time. Otherwise the shared range, scaled to the bin
+        time of ``entry``.
+        """
+        if self.params.intensity_scale == "roi":
+            return 0.0, entry_count_max(entry) + 1.0
         factor = entry.bintime / self.trace.params.bintime
         return self.intensity_range[0] * factor, self.intensity_range[1] * factor
+
+
+def entry_count_max(entry: FlidEntry) -> float:
+    """Highest photon count of the time bins shown in the maps of ``entry``.
+
+    Bins without a lifetime (outside the ROI's count range, empty or with a
+    failed fit) are not in the map and do not count; if no bin has one, the
+    highest count of all bins is used.
+    """
+    shown, every = [], []
+    for signal in entry.traces.values():
+        counts = np.asarray(signal.meta["counts"], dtype=float)
+        every.append(counts)
+        shown.append(counts[np.isfinite(np.asarray(signal.y, dtype=float))])
+    values = np.concatenate(shown) if shown else np.empty(0)
+    if values.size == 0:
+        values = np.concatenate(every) if every else np.empty(0)
+    return float(np.max(values)) if values.size else 0.0
 
 
 def irf_description(irf_kwargs: dict[str, Any]) -> dict[str, Any]:

@@ -45,6 +45,49 @@ def test_lifetime_range_validation():
         model.FlidParams(lifetime_min=5, lifetime_max=5).lifetime_range()
 
 
+def test_counts_axis_scales(handle):
+    trace = compute_trace(handle, TraceParams(bintime=1.0))
+    top = float(trace.signal.y.max()) + 1.0
+    assert model.FlidParams().intensity_range(trace.signal) == (0.0, top)
+    assert model.FlidParams(intensity_scale="roi").intensity_range(trace.signal) == (0.0, top)
+    assert model.FlidParams(intensity_scale="manual",
+                            intensity_max=500.0).intensity_range(trace.signal) == (0.0, 500.0)
+    with pytest.raises(ValueError, match="manual"):
+        model.FlidParams(intensity_scale="manual").intensity_range(trace.signal)
+    with pytest.raises(ValueError, match="counts axis"):
+        model.FlidParams(intensity_scale="median").intensity_range(trace.signal)
+
+
+def test_counts_axis_per_roi_maximum(handle):
+    # a dim ROI (low count range) next to a bright one, both maps (fit + arrival)
+    dim = {"x_min": 300.0, "x_max": 340.0, "y_min": 0.0, "y_max": 0.0}
+    params = model.FlidParams(method="both", lifetime_bins=10, intensity_bins=10,
+                              min_counts=0)
+    shared = model.compute_flids(handle, TraceParams(bintime=1.0), params, [ROI_A, ROI_B])
+    counts = np.asarray(shared.entries[0].traces["fit"].meta["counts"])
+    dim["y_max"] = float(np.median(counts[counts > 0]))
+    shared = model.compute_flids(handle, TraceParams(bintime=1.0), params, [dim, ROI_B])
+    remapped = model.remap_flids(shared, model.FlidParams(
+        method="both", lifetime_bins=10, intensity_bins=10, min_counts=0,
+        intensity_scale="roi"))
+    assert remapped.entries[0].traces["fit"] is shared.entries[0].traces["fit"]  # no refit
+    tops = []
+    for entry in remapped.entries:
+        fit = entry.traces["fit"]
+        shown = np.asarray(fit.meta["counts"])[np.isfinite(fit.y)]
+        arrival = entry.traces["mean_arrival"]
+        shown = np.concatenate([shown, np.asarray(arrival.meta["counts"])[
+            np.isfinite(arrival.y)]])
+        expected = (0.0, float(shown.max()) + 1.0)
+        assert model.entry_count_max(entry) == shown.max()
+        # both maps of one ROI share the axis
+        assert entry.images["fit"].meta["intensity_range"] == pytest.approx(expected)
+        assert entry.images["mean_arrival"].meta["intensity_range"] == pytest.approx(expected)
+        tops.append(expected[1])
+    # the dim ROI only spans its own (lower) counts, below the shared trace maximum
+    assert tops[0] <= dim["y_max"] + 1.0 < tops[1] <= shared.intensity_range[1]
+
+
 def test_compute_flids_shares_ranges_skips_empty_and_reports_progress(handle, tmp_path):
     params = model.FlidParams(lifetime_bins=20, intensity_bins=20)
     calls = []
@@ -210,6 +253,22 @@ def test_flids_computed_plotted_and_exported(window, qtbot, tmp_path, monkeypatc
     name, meta = tab.flid_plot.figure_info()
     assert meta["results"]["regions"] == ["ROI 1", "ROI 2"]
     assert np.isfinite(tab.flid_result.intensity_range).all()
+
+    # counts axis per ROI: redrawn at once, without fitting again
+    form = tab.flid_form
+    assert not form.fields["intensity_max"].isVisibleTo(form)
+    fitted = tab.flid_result.entries[0].traces["fit"]
+    form.set_value("intensity_scale", "roi")
+    assert tab.flid_result.params.intensity_scale == "roi"
+    assert tab.flid_result.entries[0].traces["fit"] is fitted
+    for entry in tab.flid_result.entries:
+        assert entry.image.meta["intensity_range"][1] == pytest.approx(
+            model.entry_count_max(entry) + 1.0)
+    form.set_value("intensity_scale", "manual")
+    assert form.fields["intensity_max"].isVisibleTo(form)
+    form.set_value("intensity_max", 123.0)
+    assert {e.image.meta["intensity_range"] for e in tab.flid_result.entries} == {
+        (0.0, 123.0)}
 
 
 # ------------------------------------------- re-histogram, methods, progress

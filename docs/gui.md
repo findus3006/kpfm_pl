@@ -342,8 +342,16 @@ bin time.
   trace keeps its bin time.
 - **Map**: lifetime and count range, bins and *Map smoothing* redraw the
   maps **instantly** from the stored per-bin lifetimes, without fitting
-  again. All maps share the same lifetime range (default 0–20 ns) and count
-  range, so their values are directly comparable. *Map smoothing* widens the
+  again. All maps share the same lifetime range (default 0–20 ns). The
+  **counts axis** starts at 0 and ends at:
+  - *Trace maximum (shared)* (default): the maximum of the time trace, the
+    same for all maps, so their values are directly comparable;
+  - *Maximum of each ROI*: the highest count of the time bins in that map,
+    so a dim ROI fills its own map instead of sitting at the bottom. The
+    maps then have different counts axes and cannot be compared on that
+    axis. With *Both*, the fitted and the mean-arrival map of one ROI
+    share their axis;
+  - *Manual*: the value of *Counts to*. *Map smoothing* widens the
   maps; set it to 0 before judging their width (the photon-noise spread of
   the lifetimes, see [ptu.md](ptu.md#lifetimeintensity-maps-flid)).
 - Maps are square. **Double-click** a map (or select its ROI and press *Pop
