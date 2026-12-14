@@ -69,6 +69,7 @@ __all__ = [
     "compute_fit",
     "compute_roi_fits",
     "compute_lifetime_trace",
+    "scale_roi",
     "fit_summary",
     "COMPONENT_COLUMNS",
     "ComponentRow",
@@ -395,13 +396,15 @@ class IRFParams:
 class LifetimeTraceParams:
     """Arguments of ``PTU.lifetime_trace``, including its own fit window.
 
-    ``roi`` (0-based) restricts the trace to one ROI; it then uses the bin
-    time of the time trace instead of ``bintime``. The fit-window settings
+    ``bintime`` is the width of the fitted time bins; ``None`` uses the bin
+    time of the time trace. ``roi`` (0-based) restricts the trace to one ROI;
+    its count range, drawn at the time trace's bin time, is scaled by the
+    ratio of the bin times (:func:`scale_roi`). The fit-window settings
     (``mode`` ... ``exclude_seam``) mean the same as in :class:`FitParams`,
     but belong to the lifetime trace only.
     """
 
-    bintime: float = 0.5
+    bintime: float | None = 0.5
     n_exp: int = 1
     bins: int = 1
     roi: int | None = None
@@ -417,6 +420,13 @@ class LifetimeTraceParams:
     def window_kwargs(self) -> dict[str, Any]:
         """Fit-window arguments, as :meth:`FitParams.window_kwargs`."""
         return _window_kwargs(self)
+
+    def effective_bintime(self, trace: TraceParams) -> float:
+        """The bin time used: ``bintime``, or that of the time trace."""
+        bintime = float(self.bintime) if self.bintime else float(trace.bintime)
+        if bintime <= 0:
+            raise ValueError("The bin time must be larger than 0.")
+        return bintime
 
     def window_values(self) -> dict[str, Any]:
         """All fit-window settings (for copying them to another form)."""
@@ -796,6 +806,17 @@ def roi_mask(signal: Signal, rois: Sequence[dict[str, float]]) -> np.ndarray:
     return mask
 
 
+def scale_roi(roi: dict[str, float], factor: float) -> dict[str, float]:
+    """``roi`` with its count range scaled by ``factor`` (e.g. for another bin time).
+
+    Counts per bin grow linearly with the bin time on average, so a box drawn
+    at 0.5 s keeps roughly the same meaning at 1 s when its count range is
+    doubled. For a blinking emitter this is only approximate: a longer bin
+    mixes on and off periods.
+    """
+    return {**roi, "y_min": roi["y_min"] * factor, "y_max": roi["y_max"] * factor}
+
+
 def clip_roi(roi: dict[str, float], trace: TraceResult) -> dict[str, float]:
     """``roi`` with its time window limited to the time window of ``trace``."""
     s = trace.signal
@@ -983,7 +1004,9 @@ def compute_lifetime_trace(handle: LoadedFile, params: TraceParams,
                            irf_kwargs: dict[str, Any] | None = None) -> Signal:
     """Mean fitted lifetime per time bin within the trace's (or an ROI's) window.
 
-    The fit window is the lifetime trace's own (``lt.window_kwargs()``).
+    The fit window is the lifetime trace's own (``lt.window_kwargs()``), the
+    bin time ``lt.effective_bintime(params)``; an ROI's count range is scaled
+    from the time trace's bin time to it.
     ``irf_kwargs`` are extra per-bin arguments from the last lifetime fit:
     :func:`irf_trace_kwargs` switches the per-bin fits to IRF reconvolution,
     :func:`background_trace_kwargs` sets the background of the tail fits.
@@ -996,18 +1019,19 @@ def compute_lifetime_trace(handle: LoadedFile, params: TraceParams,
     with handle.lock, warnings.catch_warnings():
         warnings.simplefilter("ignore", MLEFallbackWarning)
         ptu = handle.reader
+        bintime = lt.effective_bintime(params)
         if lt.roi is None:
             tstart, tend = _window(handle, params)
             ptu.dark_counts = float(params.dark_counts)
-            return ptu.lifetime_trace(x_min=tstart, x_max=tend, bintime=lt.bintime,
+            return ptu.lifetime_trace(x_min=tstart, x_max=tend, bintime=bintime,
                                       n_exp=lt.n_exp, bins=lt.bins,
                                       laser_pulse=params.laser_pulse, progress=progress,
                                       **kwargs)
         if not 0 <= lt.roi < len(rois):
             raise ValueError(f"ROI {lt.roi + 1} does not exist ({len(rois)} ROI(s) drawn).")
         trace = compute_trace(handle, params)
-        roi = clip_roi(rois[lt.roi], trace)
-        signal = ptu.lifetime_trace(roi=roi, bintime=params.bintime, n_exp=lt.n_exp,
+        roi = scale_roi(clip_roi(rois[lt.roi], trace), bintime / float(params.bintime))
+        signal = ptu.lifetime_trace(roi=roi, bintime=bintime, n_exp=lt.n_exp,
                                     bins=lt.bins, laser_pulse=params.laser_pulse,
                                     progress=progress, **kwargs)
     signal.label = f"{signal.label} ROI {lt.roi + 1}"
@@ -1560,8 +1584,11 @@ def lifetime_trace_payload(signal: Signal, source: str, params: TraceParams,
     elif signal.meta.get("background_rate") is not None:
         # Background of the per-bin tail fits, from the last lifetime fit.
         parameters["background_rate_per_s_and_bin"] = float(signal.meta["background_rate"])
+    parameters["bintime_s"] = float(signal.meta.get("bintime", lt.effective_bintime(params)))
     if lt.roi is not None and 0 <= lt.roi < len(rois):
         parameters["roi"] = dict(rois[lt.roi])
+        # the count range actually used, at the lifetime trace's bin time
+        parameters["roi_scaled"] = signal.meta.get("roi")
     meta = build_metadata(
         "PTU lifetime trace", sources=[source], parameters=parameters,
         note="Empty lifetime cells are time bins without photons, outside the ROI or "

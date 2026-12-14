@@ -110,6 +110,13 @@ _PRERISE_TOOLTIP = ("Tail fit: also fit the bins before the rising edge. With pe
                     "enter the fit at their time since that pulse (t + laser period) and "
                     "extend the observed decay to the whole period. Useful for decays "
                     "that have not reached the background within one period.")
+_BINTIME_TOOLTIP = ("Width of the time bins that are fitted (one lifetime each). Longer "
+                    "bins hold more photons, so the lifetimes are less noisy, but blinking "
+                    "is averaged over more time.\nUnticked: the bin time of the displayed "
+                    "time trace.\nThe ROIs are drawn in counts per time-trace bin; with "
+                    "another bin time their count ranges are scaled by the ratio of the "
+                    "bin times (approximate for blinking: a longer bin mixes on and off "
+                    "periods). The displayed time trace keeps its bin time.")
 _PRERISE_GAP_TOOLTIP = ("The fitted bins before the rise end this far before the histogram "
                         "maximum, which keeps the rising edge itself out of the fit.")
 _SEAM_TOOLTIP = ("Leave out the lifetime bins that are not fully inside one laser period: "
@@ -636,11 +643,10 @@ class PTUTab(BaseTab):
         f.add_choice("region", "Region", self._region_options(), "all",
                      tooltip="Region of the lifetime trace only (FLID has its own): the "
                              "whole time window of the trace, or only the time bins "
-                             "inside one ROI (then with the trace's bin time).")
-        f.add_float("bintime", "Bin time", 0.5, minimum=1e-3, maximum=600, step=0.1,
-                    decimals=3, suffix=" s",
-                    tooltip="Each bin of this width is fitted separately. Smaller bins "
-                            "give more points but noisier fits and take longer.")
+                             "inside one ROI.")
+        f.add_optional_float("bintime", "Bin time", 0.5, default=0.5, minimum=1e-3,
+                             maximum=600, step=0.1, decimals=3, suffix=" s",
+                             auto_text="as the time trace", tooltip=_BINTIME_TOOLTIP)
         f.add_int("n_exp", "Exponentials", 1, minimum=1, maximum=model.MAX_COMPONENTS,
                   tooltip="Components per bin fit. The plotted lifetime is their "
                           "intensity-weighted mean.")
@@ -694,6 +700,9 @@ class PTUTab(BaseTab):
                              "the first and last laser trigger.\nWhole time window: one "
                              "map of the displayed trace, all count levels.\nROI n: only "
                              "that ROI.")
+        f.add_optional_float("bintime", "Bin time", None, default=0.1, minimum=1e-3,
+                             maximum=600, step=0.1, decimals=3, suffix=" s",
+                             auto_text="as the time trace", tooltip=_BINTIME_TOOLTIP)
         f.add_choice("method", "Lifetime from", flid_model.METHODS, "fit",
                      tooltip="Fit: fit every time bin with exponentials (their mean "
                              "lifetime, intensity- or amplitude-weighted as chosen in "
@@ -775,7 +784,7 @@ class PTUTab(BaseTab):
                              "Manual: the value of 'Counts to'.")
         f.add_float("intensity_max", "Counts to", 1000.0, minimum=1.0, maximum=1e9, step=10,
                     decimals=1,
-                    tooltip="Upper edge of the counts axis of all maps, at the trace's "
+                    tooltip="Upper edge of the counts axis of all maps, at the FLID's "
                             "bin time; maps with an automatic bin time scale it along.")
         f.add_int("lifetime_bins", "Lifetime bins", 100, minimum=1, maximum=1024,
                   tooltip="Number of histogram bins along the lifetime axis.")
@@ -987,27 +996,34 @@ class PTUTab(BaseTab):
 
     def _update_lt_fields(self) -> None:
         f = self.lt_form
-        roi = f.value("region") != "all"
-        f.set_row_visible("bintime", not roi)
         mode = f.value("mode")
         f.set_row_visible("fraction", mode == "fraction")
         f.set_row_visible("smoothing", mode in ("fraction", "inflection"))
         f.set_row_visible("start", mode == "manual")
         f.set_row_visible("end", mode == "manual")
         f.set_row_visible("prerise_gap", bool(f.value("prerise")))
-        bintime = self._trace_bintime()
         self.lt_note.setText(
-            "Region and fit window apply to the lifetime trace only. "
-            + (f"ROI: uses the time-trace bin time ({bintime:g} s). " if roi else "")
+            "Region, bin time and fit window apply to the lifetime trace only. "
+            + self._bintime_text(f.value("bintime"))
             + "Uses the advanced fit settings (Settings menu) and the time window of the "
               "displayed trace.")
 
+    def _bintime_text(self, bintime: float | None) -> str:
+        """Which bin time is used and how the ROIs' count ranges follow."""
+        trace = self._trace_bintime()
+        if not bintime or bintime == trace:
+            return f"Bin time: as the time trace ({trace:g} s). "
+        return (f"Bin time {bintime:g} s: the ROIs' count ranges are scaled by "
+                f"{bintime / trace:g} from the time trace's {trace:g} s. ")
+
     def _update_flid_note(self) -> None:
         self.flid_note.setText(
-            f"Uses the time-trace bin time ({self._trace_bintime():g} s) unless the "
-            "automatic bin time raises it, the fit window below and the advanced fit "
-            "settings (Settings menu: guesses, bounds, weighting). 'Region' selects the time bins, the "
-            "fit window the part of each decay. FLIDs usually need ≥ 100 photons per bin.")
+            self._bintime_text(self.flid_form.value("bintime") if hasattr(self, "flid_form")
+                               else None)
+            + "The automatic bin time can raise it. Uses the fit window below and the "
+              "advanced fit settings (Settings menu: guesses, bounds, weighting). "
+              "'Region' selects the time bins, the fit window the part of each decay. "
+              "FLIDs usually need ≥ 100 photons per bin.")
 
     def _update_flid_fields(self) -> None:
         f = self.flid_form
@@ -1027,6 +1043,7 @@ class PTUTab(BaseTab):
     def _flid_form_changed(self) -> None:
         """Map settings redraw the FLIDs at once; other settings need 'Compute FLIDs'."""
         self._update_flid_fields()
+        self._update_flid_note()
         result = self.flid_result
         if result is None:
             return
@@ -1487,6 +1504,11 @@ class PTUTab(BaseTab):
 
     def _lifetime_done(self, value) -> None:
         self.lifetime = value
+        signal, _source, params, lt = value[:4]
+        bintime = float(signal.meta.get("bintime", params.bintime))
+        if lt.roi is not None and bintime != params.bintime:
+            self.ctx.log.info(f"Lifetime trace bin time {bintime:g} s: count range of "
+                              f"ROI {lt.roi + 1} scaled by {bintime / params.bintime:g}.")
         fallback = model.bin_fallback_text(value[0])
         if fallback:
             self.ctx.log.warning(f"Lifetime trace: {fallback}")
@@ -1527,6 +1549,9 @@ class PTUTab(BaseTab):
                    else flid_model.default_roi(result.trace))
             self.ctx.log.info(f"No ROI drawn: using {roi['x_min']:.1f}–{roi['x_max']:.1f} s "
                               "(between the first and last laser trigger).")
+        if result.roi_scale != 1.0:
+            self.ctx.log.info(f"FLID bin time {result.trace.params.bintime:g} s: ROI count "
+                              f"ranges scaled by {result.roi_scale:g}.")
         for index, _roi, message in result.skipped:
             self.ctx.log.warning(f"ROI {index + 1} skipped: {message}")
         for entry in result.entries:

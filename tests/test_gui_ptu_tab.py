@@ -202,12 +202,21 @@ def test_flid_region_is_independent_of_the_lifetime_trace_region(window, qtbot, 
 def test_roi_lifetime_trace(window, qtbot, tab):
     tab.set_rois([ROI_A])
     tab.lt_form.set_value("region", "roi:1")
-    assert not tab.lt_form.fields["bintime"].isVisibleTo(tab)
+    # the bin time applies to ROIs too; unticked it is the time trace's
+    assert tab.lt_form.fields["bintime"].isVisibleTo(tab.lt_form)
+    tab.lt_form.set_value("bintime", None)
+    assert "as the time trace" in tab.lt_note.text()
     tab.run_lifetime_trace()
     _wait(window, qtbot, lambda: tab.lifetime is not None, timeout=120000)
     signal, *_rest, lt, _options, rois = tab.lifetime
     assert lt.roi == 0 and signal.meta["bintime"] == 1.0 and rois == [ROI_A]
     assert tab.plots.currentWidget() is tab.lt_plot
+    tab.lt_form.set_value("bintime", 2.0)
+    assert "scaled by 2" in tab.lt_note.text()
+    tab.lifetime = None
+    tab.run_lifetime_trace()
+    _wait(window, qtbot, lambda: tab.lifetime is not None, timeout=120000)
+    assert tab.lifetime[0].meta["bintime"] == 2.0
 
 
 def test_advanced_fit_settings_dialog_round_trip(window, qtbot, tab):

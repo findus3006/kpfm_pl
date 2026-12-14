@@ -30,7 +30,15 @@ from ...fitting import MLEFallbackWarning
 from ...ptu import flid_map
 from ..export import ExportPayload, build_metadata, describe_meta
 from .files import LoadedFile
-from .ptu import FitOptions, TraceParams, TraceResult, clip_roi, compute_trace, roi_mask
+from .ptu import (
+    FitOptions,
+    TraceParams,
+    TraceResult,
+    clip_roi,
+    compute_trace,
+    roi_mask,
+    scale_roi,
+)
 
 __all__ = [
     "FlidParams",
@@ -87,7 +95,9 @@ class FlidParams:
     the lifetime bins that are not fully inside one laser period
     (``PTU.seam_bins``), for both methods. ``min_counts`` (0 disables),
     ``coverage`` and ``auto_bintime`` are the photon-count check of
-    ``PTU.flid``.
+    ``PTU.flid``. ``bintime`` is the FLID's bin time (``None``: that of the
+    time trace); the ROIs' count ranges are scaled to it (:func:`scale_rois`)
+    and the automatic bin time can only raise it.
     """
 
     n_exp: int = 1
@@ -111,6 +121,7 @@ class FlidParams:
     min_counts: float = 100.0
     coverage: float = 0.9
     auto_bintime: bool = False
+    bintime: float | None = None
     prerise: bool = False
     prerise_gap: float = 2.0
     exclude_seam: bool = True
@@ -153,6 +164,13 @@ class FlidParams:
         if not self.prerise:
             return {}
         return {"prerise": True, "prerise_gap": float(self.prerise_gap)}
+
+    def effective_bintime(self, trace: TraceParams) -> float:
+        """The bin time used: ``bintime``, or that of the time trace."""
+        bintime = float(self.bintime) if self.bintime else float(trace.bintime)
+        if bintime <= 0:
+            raise ValueError("The bin time must be larger than 0.")
+        return bintime
 
     def methods(self) -> list[str]:
         """The per-bin lifetimes to compute, in display order."""
@@ -223,6 +241,9 @@ class FlidResult:
     fallback: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
     options: FitOptions = field(default_factory=FitOptions)
+    #: Factor applied to the ROIs' count ranges (FLID bin time / time-trace
+    #: bin time); ``trace`` is computed at the FLID bin time.
+    roi_scale: float = 1.0
 
     def entry_name(self, entry: FlidEntry) -> str:
         """Display name of ``entry``: its ROI, or the window it stands for."""
@@ -306,8 +327,7 @@ def scale_rois(rois: Sequence[dict[str, float]], factor: float) -> list[dict[str
     Counts per bin grow linearly with the bin time, so a box drawn at 0.5 s
     keeps roughly the same meaning at 1 s when its count range is doubled.
     """
-    return [{**roi, "y_min": roi["y_min"] * factor, "y_max": roi["y_max"] * factor}
-            for roi in rois]
+    return [scale_roi(roi, factor) for roi in rois]
 
 
 def count_check_text(check: dict[str, Any] | None) -> str | None:
@@ -388,6 +408,12 @@ def compute_flids(handle: LoadedFile, trace_params: TraceParams, params: FlidPar
     options = options or FitOptions()
     options.validate()
     fit_kwargs = options.fit_kwargs(params.n_exp, per_bin=True)
+    bintime = params.effective_bintime(trace_params)
+    roi_scale = bintime / float(trace_params.bintime)
+    if roi_scale != 1.0:
+        # The ROIs were drawn on the trace at its bin time.
+        rois = scale_rois(rois, roi_scale)
+        trace_params = dataclasses.replace(trace_params, bintime=bintime)
     with handle.lock:
         trace = compute_trace(handle, trace_params)
         intensity_range = params.intensity_range(trace.signal)
@@ -413,7 +439,8 @@ def compute_flids(handle: LoadedFile, trace_params: TraceParams, params: FlidPar
         tracker = _Progress(progress, [_selected_bins(trace, roi)
                                        for _, roi in selected for _ in methods])
         result = FlidResult([], [], trace, params, lifetime_range, intensity_range,
-                            str(handle.path), fallback, options=options)
+                            str(handle.path), fallback, options=options,
+                            roi_scale=roi_scale)
         if irf_kwargs:
             key = "irf" if "irf" in irf_kwargs else "background"
             result.extra[key] = irf_description(irf_kwargs)
@@ -484,6 +511,7 @@ def _metadata(result: FlidResult, entry: FlidEntry, analysis: str) -> dict[str, 
                  "roi": entry.roi,
                  "roi_is_fallback": result.fallback,
                  "bintime_s": entry.bintime,
+                 "roi_count_scale": result.roi_scale,
                  "count_check": entry.count_check,
                  "time_bins_in_roi": entry.n_bins,
                  "time_bins_fitted": entry.n_fitted,

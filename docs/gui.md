@@ -158,8 +158,11 @@ of the fits and are subtracted before mean arrival times are taken.
   **Delete** removes the selected box. The list shows every ROI in its
   colour; *Add ROI from numbers* adds an exact box. An ROI is a time window
   *and* a range of counts per bin, so it belongs to the bin time it was drawn
-  at: when you change the bin time, the count ranges are rescaled, and
-  everything that uses ROIs runs with the trace's bin time.
+  at: when you change the bin time, the count ranges are rescaled. The
+  lifetime fit and the antibunching tab use the ROIs at the trace's bin
+  time. The lifetime trace and the FLIDs can have their own bin time (see
+  below); their ROI count ranges are then scaled by the ratio of the bin
+  times.
 - **On/off states**: bins above *On state* (% of the maximum) form the on
   state, bins below *Off state* the off state. The thresholds are drawn on
   the trace.
@@ -298,8 +301,13 @@ lifetime fit, the lifetime trace and the FLIDs; the line *Advanced: …* in the
 ### Lifetime trace
 
 *Compute lifetime trace* fits every time bin separately and plots the mean
-lifetime against time (grey: counts). *Region* restricts it to one ROI
-(then with the trace's bin time). It has its own **fit window** (*Fit
+lifetime against time (grey: counts). *Region* restricts it to one ROI.
+**Bin time** is the width of the fitted time bins (default 0.5 s); unticked,
+it is the bin time of the displayed time trace. It also applies to an ROI:
+with another bin time than the trace's, the ROI's count range is multiplied
+by the ratio of the bin times (e.g. drawn at 10 ms, fitted at 100 ms: ×10),
+and the log says so. This is approximate for a blinking emitter, because a
+longer bin mixes on and off periods. It has its own **fit window** (*Fit
 start*, *Edge fraction*, *Edge smoothing*, *Start*/*End*, *Before the rise*,
 *Seam bins*; they mean the same as in the lifetime fit), so the lifetime
 fit, the lifetime trace and the FLIDs can each fit a different part of the
@@ -313,8 +321,15 @@ while; watch the progress bar, *Cancel* stops it.
 
 ### FLID maps
 
-*Compute FLIDs* builds fluorescence-lifetime–intensity maps with the trace's
-bin time.
+*Compute FLIDs* builds fluorescence-lifetime–intensity maps.
+
+- **Bin time**: unticked (default), the bin time of the displayed time
+  trace; ticked, the FLID's own. The FLID then computes the time trace at
+  that bin time (the small trace above the maps shows it, with the ROIs
+  scaled onto it). The ROIs' count ranges are multiplied by the ratio of
+  the bin times (the log says so; approximate for blinking, as for the
+  lifetime trace), and the counts axis and *Counts to* refer to the FLID's
+  bin time. The displayed time trace in the main plot keeps its bin time.
 
 - **Region** (independent of the lifetime trace's): *Each ROI* gives one map
   per ROI, coloured like the ROI (without ROIs: the window between the first
@@ -337,9 +352,8 @@ bin time.
 - **Photons per time bin**: at least *At least* photons *in* that share of
   the bins (90 %; 50 % is the median). Otherwise the log suggests a longer
   bin time for that ROI. With *Bin time: automatic (per ROI)* such an ROI is
-  computed with the suggested bin time instead; its count range and counts
-  axis are scaled along, and its title shows the bin time. The displayed
-  trace keeps its bin time.
+  computed with the suggested (longer) bin time instead; its count range
+  and counts axis are scaled along, and its title shows the bin time.
 - **Map**: lifetime and count range, bins and *Map smoothing* redraw the
   maps **instantly** from the stored per-bin lifetimes, without fitting
   again. All maps share the same lifetime range (default 0–20 ns). The

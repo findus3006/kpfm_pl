@@ -212,13 +212,26 @@ def test_each_roi_is_fitted_and_empty_ones_are_skipped(handle, tmp_path):
     assert "ROI 3 weighted residuals y (sigma)" in header
 
 
-def test_roi_lifetime_trace_uses_trace_bin_time(handle):
-    lt = model.LifetimeTraceParams(bintime=50.0, roi=0)
-    signal = model.compute_lifetime_trace(handle, model.TraceParams(bintime=2.0),
-                                          lt, rois=[ROI_A])
+def test_roi_lifetime_trace_bin_time(handle):
+    # unticked bin time: the time trace's
+    lt = model.LifetimeTraceParams(bintime=None, roi=0)
+    params = model.TraceParams(bintime=2.0)
+    assert lt.effective_bintime(params) == 2.0
+    signal = model.compute_lifetime_trace(handle, params, lt, rois=[ROI_A])
     assert signal.meta["bintime"] == 2.0 and signal.label.endswith("ROI 1")
     finite = signal.x[np.isfinite(signal.y)]
     assert finite.size and finite[0] >= ROI_A["x_min"] - 2.0 and finite[-1] < ROI_A["x_max"]
+    # own bin time: the ROI's count range is scaled by the ratio of the bin times
+    roi = {**ROI_A, "y_min": 10.0, "y_max": 1e5}
+    lt = model.LifetimeTraceParams(bintime=4.0, roi=0)
+    signal = model.compute_lifetime_trace(handle, params, lt, rois=[roi])
+    assert signal.meta["bintime"] == 4.0
+    assert signal.meta["roi"]["y_min"] == pytest.approx(20.0)
+    assert signal.meta["roi"]["y_max"] == pytest.approx(2e5)
+    payload = model.lifetime_trace_payload(signal, "x.ptu", params, lt, rois=[roi])
+    assert payload.metadata["parameters"]["bintime_s"] == 4.0
+    assert payload.metadata["parameters"]["roi"]["y_min"] == 10.0
+    assert model.scale_roi(roi, 0.5)["y_max"] == 5e4
     with pytest.raises(ValueError, match="ROI 2"):
         model.compute_lifetime_trace(handle, model.TraceParams(bintime=2.0),
                                      model.LifetimeTraceParams(roi=1),

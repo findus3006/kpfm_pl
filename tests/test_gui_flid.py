@@ -45,6 +45,29 @@ def test_lifetime_range_validation():
         model.FlidParams(lifetime_min=5, lifetime_max=5).lifetime_range()
 
 
+def test_flid_bin_time_scales_rois_and_trace(handle):
+    roi = {**ROI_A, "y_min": 0.0, "y_max": 1e4}
+    params = model.FlidParams(method="mean_arrival", lifetime_bins=10, intensity_bins=10,
+                              min_counts=0)
+    assert params.effective_bintime(TraceParams(bintime=1.0)) == 1.0     # as the trace
+    same = model.compute_flids(handle, TraceParams(bintime=1.0), params, [roi])
+    assert same.roi_scale == 1.0 and same.entries[0].bintime == 1.0
+
+    own = model.FlidParams(method="mean_arrival", lifetime_bins=10, intensity_bins=10,
+                           min_counts=0, bintime=4.0)
+    result = model.compute_flids(handle, TraceParams(bintime=1.0), own, [roi])
+    entry = result.entries[0]
+    assert result.roi_scale == 4.0 and entry.bintime == 4.0
+    assert result.trace.params.bintime == 4.0          # the overview trace too
+    assert entry.roi["y_max"] == pytest.approx(4e4)     # count range scaled
+    # the shared counts axis follows the trace at the FLID bin time, unscaled
+    assert result.intensity_range[1] == pytest.approx(result.trace.signal.y.max() + 1)
+    assert entry.image.meta["intensity_range"] == pytest.approx(result.intensity_range)
+    meta = model.flid_payload(result, entry).metadata["results"]
+    assert meta["bintime_s"] == 4.0 and meta["roi_count_scale"] == 4.0
+    assert not own.same_lifetimes(params)              # needs a new computation
+
+
 def test_counts_axis_scales(handle):
     trace = compute_trace(handle, TraceParams(bintime=1.0))
     top = float(trace.signal.y.max()) + 1.0

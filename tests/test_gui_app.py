@@ -195,7 +195,7 @@ def test_wheel_only_changes_a_field_after_a_click(window, qtbot):
     qtbot.waitExposed(window)
     tab = window.tab_widgets[0]
     tab.groups["Lifetime trace"].set_expanded(True)
-    spin, combo = tab.lt_form.fields["bintime"], tab.lt_form.fields["mode"]
+    spin, combo = tab.lt_form.fields["fraction"], tab.lt_form.fields["mode"]
     assert spin.focusPolicy() == Qt.FocusPolicy.StrongFocus      # wheel gives no focus
     assert combo.focusPolicy() == Qt.FocusPolicy.StrongFocus
     spin.clearFocus()
@@ -209,5 +209,5 @@ def test_wheel_only_changes_a_field_after_a_click(window, qtbot):
     window.activateWindow()
     spin.setFocus(Qt.FocusReason.MouseFocusReason)
     qtbot.waitUntil(spin.hasFocus, timeout=2000)
-    _wheel(spin)
+    _wheel(spin, -1)
     assert spin.value() != before                   # after a click it does
