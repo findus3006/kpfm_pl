@@ -84,7 +84,9 @@ def test_rois_feed_the_fit_sources_and_each_roi_is_fitted(window, qtbot, tab, tm
     tab.set_rois([ROI_A, ROI_B])
     sources = _combo_texts(tab.fit_form, "source")
     assert {"ROI 1", "ROI 2", "All ROIs combined", "Each ROI separately"} <= set(sources)
-    assert _combo_texts(tab.lt_form, "region") == ["Whole time window", "ROI 1", "ROI 2"]
+    assert _combo_texts(tab.lt_form, "region") == ["Whole time window",
+                                                   "All ROIs (each fitted on its own)",
+                                                   "ROI 1", "ROI 2"]
 
     tab.fit_form.set_values({"source": "each", "n_exp": 1})
     tab.run_fit()
@@ -584,3 +586,48 @@ def test_irf_is_loaded_with_the_sample_alignment(window, qtbot, tab):
     _wait(window, qtbot, lambda: tab.irf.reader.detector_alignment is not None, timeout=120000)
     assert "aligned to detector 1" in tab.irf_label.text()
     tab.clear_irf()
+
+
+def test_rois_between_laser_triggers(window, qtbot, tab):
+    numbers = tab._trigger_numbers()
+    assert len(numbers) >= 2
+    f = tab.trigger_roi_form
+    assert _combo_texts(f, "first")[:2] == [f"Trigger {n}" for n, _ in numbers[:2]]
+    f.set_values({"first": numbers[0][0], "last": numbers[1][0], "step": 2,
+                  "start_offset": 1.0, "end_offset": 2.0})
+    assert tab.trigger_roi_note.text().startswith("1 ROI(s)")
+    tab.set_rois([ROI_A])
+    tab.add_trigger_rois()
+    assert len(tab.rois) == 2 and tab.rois[0] == ROI_A    # existing ROIs are kept
+    roi = tab.rois[1]
+    assert roi["x_min"] == pytest.approx(numbers[0][1] + 1.0)
+    assert roi["x_max"] == pytest.approx(numbers[1][1] - 2.0)
+    assert roi["y_min"] == 0.0 and roi["y_max"] > tab.trace.signal.y.max()
+    # a window that the offsets use up adds nothing
+    f.set_value("start_offset", 1e4)
+    tab.add_trigger_rois()
+    assert len(tab.rois) == 2
+
+
+def test_lifetime_trace_of_all_rois_reuses_the_flid_fits(window, qtbot, tab):
+    tab.set_rois([ROI_A, ROI_B])
+    tab.flid_form.set_values({"lifetime_bins": 10, "intensity_bins": 10, "n_exp": 2})
+    assert "differ" in tab.lt_same.text() and "exponentials" in tab.flid_same.text()
+    tab.copy_lt_from_flid()
+    assert tab.lt_form.value("n_exp") == 2 and tab.lt_form.value("bintime") is None
+    assert tab.lt_same.text().startswith("✓") and tab.flid_same.text().startswith("✓")
+    tab.flid_form.set_value("n_exp", 1)
+    tab.copy_flid_from_lt()
+    assert tab.flid_form.value("n_exp") == 2 and tab.flid_same.text().startswith("✓")
+
+    tab.run_flids()
+    _wait(window, qtbot, lambda: tab.flid_result is not None, timeout=120000)
+    tab.lt_form.set_value("region", "rois")
+    tab.run_lifetime_trace()
+    _wait(window, qtbot, lambda: tab.lifetime is not None, timeout=120000)
+    signal, *_rest, lt, _options, _rois = tab.lifetime
+    assert lt.all_rois and signal.meta["reused_rois"] == [0, 1]
+    assert set(signal.meta["roi_index"].tolist()) == {0, 1}
+    # one marker series per ROI, in the ROI's colour
+    ax = tab.lt_plot.figure.axes[0]
+    assert len([line for line in ax.get_lines() if line.get_marker() == "."]) == 2

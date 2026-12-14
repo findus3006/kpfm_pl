@@ -163,6 +163,16 @@ of the fits and are subtracted before mean arrival times are taken.
   time. The lifetime trace and the FLIDs can have their own bin time (see
   below); their ROI count ranges are then scaled by the ratio of the bin
   times.
+- **ROIs between laser triggers**: below the ROI list, pick *From trigger*
+  and *To trigger* (numbers as in the plot) and *Repeat every* n triggers.
+  *Add ROIs from triggers* then adds one ROI from trigger 2 to 3, the next
+  from 4 to 5, 6 to 7, … (with *Repeat every 2*) up to the last trigger in
+  the trace; *Repeat every 0* adds only the first one. *Skip after opening*
+  and *Stop before closing* shorten every ROI at its start and end, e.g. to
+  leave out the switching transient of the laser. These ROIs take all count
+  levels (from 0 to 10 % above the trace maximum). The note below the
+  fields lists the ROIs that would be added. Existing ROIs are kept (*Clear
+  all* removes them), and the new ones can be edited like drawn ones.
 - **On/off states**: bins above *On state* (% of the maximum) form the on
   state, bins below *Off state* the off state. The thresholds are drawn on
   the trace.
@@ -301,7 +311,13 @@ lifetime fit, the lifetime trace and the FLIDs; the line *Advanced: …* in the
 ### Lifetime trace
 
 *Compute lifetime trace* fits every time bin separately and plots the mean
-lifetime against time (grey: counts). *Region* restricts it to one ROI.
+lifetime against time (grey: counts). *Region* restricts it to one ROI, or
+*All ROIs (each fitted on its own)*: every ROI is fitted separately, with
+its own fit window found on its own summed decay (exactly as the FLID's
+*Each ROI*), and the results are shown together on the real time axis in
+the ROI colours; time outside the ROIs is left empty. ROIs without photons
+are skipped (see the log). The CSV export then has a column *roi* with the
+ROI number of every time bin.
 **Bin time** is the width of the fitted time bins (default 0.5 s); unticked,
 it is the bin time of the displayed time trace. It also applies to an ROI:
 with another bin time than the trace's, the ROI's count range is multiplied
@@ -317,7 +333,27 @@ time bin holds too few photons for its own background or IRF shift: with
 *fit background B* or the IRF ticked, the per-bin fits reuse the background
 (and δ, scatter) of the **last lifetime fit**; without such a fit they use
 the dark counts or the tail fit and say so in the log. This can take a
-while; watch the progress bar, *Cancel* stops it.
+while; watch the progress bar, *Cancel* stops it. *Photons per time bin*
+works as for the FLIDs (see below).
+
+### Reusing fits between the lifetime trace and the FLIDs
+
+The lifetime trace and the FLID fit the same time bins in the same way when
+their **bin time, exponentials, lifetime binning, fit window and photon
+check** are equal (the advanced fit settings, the IRF/background and the
+ROIs are shared anyway). A **green note** in both groups says so; otherwise
+a grey note lists what differs. *Copy settings from "FLID"* (in the
+lifetime trace group) and *Copy settings from "Lifetime trace"* (in the FLID
+group) make them equal. With equal settings, the per-bin fits of an ROI are
+computed only once: computing the FLIDs after a lifetime trace of the same
+ROIs (*All ROIs* or *ROI n*), or the other way round, takes the fits over
+and the log says "per-bin fits … reused". Only the maps are built again;
+with *Lifetime from: Both* the mean arrival times are still computed. The
+fits are recomputed as soon as anything that changes them changes (also the
+detector selection, the lifetime shift or the dark counts), and they are
+forgotten when another file is opened. The whole time window of the
+lifetime trace and of the FLID are selected slightly differently, so only
+ROIs share their fits.
 
 ### FLID maps
 
@@ -351,7 +387,7 @@ while; watch the progress bar, *Cancel* stops it.
   ticked the per-bin fits use the background of the last lifetime fit.
 - **Photons per time bin**: at least *At least* photons *in* that share of
   the bins (90 %; 50 % is the median). Otherwise the log suggests a longer
-  bin time for that ROI. With *Bin time: automatic (per ROI)* such an ROI is
+  bin time for that ROI. The lifetime trace has the same fields. With *Bin time: automatic (per ROI)* such an ROI is
   computed with the suggested (longer) bin time instead; its count range
   and counts axis are scaled along, and its title shows the bin time.
 - **Map**: lifetime and count range, bins and *Map smoothing* redraw the

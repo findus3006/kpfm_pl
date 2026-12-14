@@ -680,3 +680,131 @@ def test_bin_runs_group_neighbouring_bins():
     assert model.bin_runs([1.0, 1.1, 1.2, 5.0, 9.0, 9.1], 0.1) == [(1.0, 1.2), (5.0, 5.0),
                                                                    (9.0, 9.1)]
 
+
+
+# ------------------------------------------------ trigger ROIs and fit reuse
+TRIGGERS = [(1, 0.0), (2, 10.0), (3, 20.0), (4, 30.0), (5, 40.0), (6, 50.0), (7, 60.0)]
+
+
+def test_trigger_rois_repeat_every_step():
+    rois, skipped = model.trigger_rois(TRIGGERS, 2, 3, step=2, y_max=50.0)
+    assert skipped == 0
+    assert [(r["x_min"], r["x_max"]) for r in rois] == [(10.0, 20.0), (30.0, 40.0),
+                                                        (50.0, 60.0)]
+    assert all(r["y_min"] == 0.0 and r["y_max"] == 50.0 for r in rois)
+    # a longer window with step 3: 2-4, 5-7
+    rois, _ = model.trigger_rois(TRIGGERS, 2, 4, step=3, y_max=1.0)
+    assert [(r["x_min"], r["x_max"]) for r in rois] == [(10.0, 30.0), (40.0, 60.0)]
+    # step 0: only once; offsets move both ends inwards
+    rois, _ = model.trigger_rois(TRIGGERS, 2, 3, step=0, start_offset=1.0, end_offset=0.5,
+                                 y_max=1.0)
+    assert [(r["x_min"], r["x_max"]) for r in rois] == [(11.0, 19.5)]
+    rois, skipped = model.trigger_rois(TRIGGERS, 2, 3, step=2, start_offset=6.0,
+                                       end_offset=5.0, y_max=1.0)
+    assert rois == [] and skipped == 3
+
+
+def test_trigger_rois_reject_bad_input():
+    with pytest.raises(ValueError, match="Trigger 9"):
+        model.trigger_rois(TRIGGERS, 2, 9, y_max=1.0)
+    with pytest.raises(ValueError, match="after"):
+        model.trigger_rois(TRIGGERS, 3, 2, y_max=1.0)
+    with pytest.raises(ValueError, match="offsets"):
+        model.trigger_rois(TRIGGERS, 2, 3, start_offset=-1.0, y_max=1.0)
+
+
+def test_all_counts_top_and_roi_numbers_text():
+    signal = Signal(np.arange(3.0), np.array([1.0, 9.0, 4.0]))
+    assert model.all_counts_top(signal) == 11.0
+    assert model.roi_numbers_text([0]) == "ROI 1"
+    assert model.roi_numbers_text([0, 1, 2, 4, 6, 7]) == "ROIs 1–3, 5, 7–8"
+
+
+def test_join_roi_traces_sorts_by_time_and_labels_the_rois():
+    a = Signal(np.array([30.0, 31.0]), np.array([2.0, 3.0]),
+               meta={"counts": np.array([5, 6]), "bintime": 1.0, "roi": {"x_min": 30.0},
+                     "count_check": None, "weighting": "poisson"})
+    b = Signal(np.array([10.0, 11.0]), np.array([4.0, np.nan]),
+               meta={"counts": np.array([7, 8]), "bintime": 2.0, "roi": {"x_min": 10.0},
+                     "count_check": {"passed": True}})
+    joined = model.join_roi_traces([(0, a), (2, b)], "all")
+    np.testing.assert_array_equal(joined.x, [10.0, 11.0, 30.0, 31.0])
+    np.testing.assert_array_equal(joined.meta["roi_index"], [2, 2, 0, 0])
+    np.testing.assert_array_equal(joined.meta["counts"], [7, 8, 5, 6])
+    assert joined.meta["roi_numbers"] == [1, 3]
+    assert joined.meta["roi_bintimes"] == [1.0, 2.0]
+    assert joined.meta["weighting"] == "poisson" and "roi" not in joined.meta
+    with pytest.raises(ValueError, match="No ROI"):
+        model.join_roi_traces([])
+
+
+def test_cache_key_ignores_settings_the_fit_start_does_not_use():
+    handle = load_ptu(PULSE)
+    base = {"roi": ROI_A, "bintime": 5.0, "mode": "manual", "start": 1.0, "end": None}
+    key = model.BinFitCache.key(handle, {**base, "fraction": 0.9, "smoothing": 1.0})
+    assert key == model.BinFitCache.key(handle, {**base, "fraction": 0.5,
+                                                 "progress": print})
+    assert key == model.BinFitCache.key(handle, {**base, "exclude_seam": True,
+                                                 "prerise": False, "prerise_gap": 9.0,
+                                                 "min_counts": None})
+    assert key != model.BinFitCache.key(handle, {**base, "start": 2.0})
+    handle.reader.dark_counts = 5.0         # state of the file is part of the key
+    assert key != model.BinFitCache.key(handle, base)
+
+
+def test_all_rois_lifetime_trace_and_flid_share_their_fits(tmp_path):
+    from kpfm_pl.gui.models import flid as flid_model
+    handle = load_ptu(PULSE)          # own reader: an empty fit cache
+    params = model.TraceParams(bintime=2.0)
+    empty = {"x_min": 0.0, "x_max": 100.0, "y_min": 1e6, "y_max": 2e6}
+    rois = [ROI_B, empty, ROI_A]
+    lt = model.LifetimeTraceParams(bintime=None, all_rois=True)
+    calls = []
+    signal = model.compute_lifetime_trace(handle, params, lt,
+                                          lambda d, t: calls.append((d, t)), rois=rois)
+    assert calls and calls[-1][0] == calls[-1][1]
+    assert signal.meta["reused_rois"] == [] and signal.label.endswith("all ROIs")
+    assert [i for i, _ in signal.meta["skipped_rois"]] == [1]
+    assert signal.meta["roi_numbers"] == [1, 3]
+    assert np.all(np.diff(signal.x) > 0)
+    assert set(signal.meta["roi_index"].tolist()) == {0, 2}
+    inside = signal.x[signal.meta["roi_index"] == 2]
+    assert inside.min() >= ROI_A["x_min"] and inside.max() < ROI_A["x_max"]
+    payload = model.lifetime_trace_payload(signal, str(PULSE), params, lt, rois=rois)
+    assert payload.metadata["parameters"]["skipped_rois"] == [2]
+    text = write_payload_csv(tmp_path / "lt.csv", payload).read_text(encoding="utf-8")
+    assert "roi" in next(line for line in text.splitlines() if not line.startswith("#"))
+
+    # The FLID with the same settings reuses every ROI's fits ...
+    flid = flid_model.FlidParams(lifetime_bins=10, intensity_bins=10)
+    assert model.bin_fit_differences(lt, flid, params) == []
+    result = flid_model.compute_flids(handle, params, flid, [ROI_B, ROI_A])
+    assert result.reused == [0, 1]
+    fitted = result.entries[1].traces["fit"]
+    rows = signal.meta["roi_index"] == 2
+    np.testing.assert_array_equal(fitted.y, signal.y[rows])
+    # ... a single-ROI lifetime trace too, but not with other settings.
+    one = model.compute_lifetime_trace(
+        handle, params, dataclasses.replace(lt, all_rois=False, roi=0), rois=[ROI_A])
+    assert one.meta["reused_rois"] == [0] and one.label.endswith("ROI 1")
+    other = dataclasses.replace(flid, n_exp=2)
+    assert model.bin_fit_differences(lt, other, params) == ["exponentials"]
+    assert flid_model.compute_flids(handle, params, other, [ROI_A]).reused == []
+
+
+def test_bin_fit_differences_compare_the_effective_settings():
+    from kpfm_pl.gui.models import flid as flid_model
+    lt = model.LifetimeTraceParams()                  # own bin time 0.5 s
+    flid = flid_model.FlidParams()                    # the time trace's bin time
+    assert model.bin_fit_differences(lt, flid, model.TraceParams(bintime=0.5)) == []
+    assert model.bin_fit_differences(lt, flid, model.TraceParams(bintime=1.0)) == ["bin time"]
+    # the edge fraction is not used by a manual fit start
+    manual = dataclasses.replace(lt, mode="manual", fraction=0.5)
+    flid_manual = dataclasses.replace(flid, mode="manual", bintime=0.5)
+    assert model.bin_fit_differences(manual, flid_manual, model.TraceParams()) == []
+    assert "mean arrival" in model.bin_fit_differences(
+        lt, dataclasses.replace(flid, method="mean_arrival"), model.TraceParams())[0]
+    # copying the shared settings makes them equal
+    copied = model.LifetimeTraceParams(**dataclasses.replace(flid, n_exp=2).bin_fit_values())
+    assert model.bin_fit_differences(copied, dataclasses.replace(flid, n_exp=2),
+                                     model.TraceParams(bintime=0.1)) == []

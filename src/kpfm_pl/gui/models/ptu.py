@@ -69,6 +69,17 @@ __all__ = [
     "compute_fit",
     "compute_roi_fits",
     "compute_lifetime_trace",
+    "all_counts_top",
+    "trigger_rois",
+    "BinFitCache",
+    "bin_fit_cache",
+    "cached_lifetime_trace",
+    "MultiProgress",
+    "rois_at_bintime",
+    "join_roi_traces",
+    "bin_fit_differences",
+    "roi_numbers_text",
+    "BIN_FIT_FIELDS",
     "scale_roi",
     "fit_summary",
     "COMPONENT_COLUMNS",
@@ -190,6 +201,12 @@ class FitParams:
 #: Fit-window settings shared by :class:`FitParams` and :class:`LifetimeTraceParams`.
 WINDOW_FIELDS = ("mode", "fraction", "smoothing", "start", "end", "prerise",
                  "prerise_gap", "exclude_seam")
+
+
+#: Settings of the per-bin fits shared by the lifetime trace and the FLID; when
+#: they are equal, both reuse each other's fits of the same ROI.
+BIN_FIT_FIELDS = ("bintime", "n_exp", "bins", *WINDOW_FIELDS, "min_counts", "coverage",
+                  "auto_bintime")
 
 
 def _window_kwargs(params) -> dict[str, Any]:
@@ -398,16 +415,22 @@ class LifetimeTraceParams:
 
     ``bintime`` is the width of the fitted time bins; ``None`` uses the bin
     time of the time trace. ``roi`` (0-based) restricts the trace to one ROI;
-    its count range, drawn at the time trace's bin time, is scaled by the
-    ratio of the bin times (:func:`scale_roi`). The fit-window settings
-    (``mode`` ... ``exclude_seam``) mean the same as in :class:`FitParams`,
-    but belong to the lifetime trace only.
+    ``all_rois`` (overrides ``roi``) computes it in every ROI, each ROI fitted
+    on its own (its own fit window, as the FLID's *Each ROI*), and joins them
+    on the time axis (:func:`join_roi_traces`). An ROI's count range, drawn at
+    the time trace's bin time, is scaled by the ratio of the bin times
+    (:func:`scale_roi`). The fit-window settings (``mode`` ...
+    ``exclude_seam``) mean the same as in :class:`FitParams`, but belong to
+    the lifetime trace only. ``min_counts`` (0 disables), ``coverage`` and
+    ``auto_bintime`` are the photon-count check of ``PTU.lifetime_trace``
+    (the automatic bin time is chosen per ROI).
     """
 
     bintime: float | None = 0.5
     n_exp: int = 1
     bins: int = 1
     roi: int | None = None
+    all_rois: bool = False
     mode: str = "fraction"
     fraction: float = 0.95
     smoothing: float = 2.0
@@ -416,10 +439,22 @@ class LifetimeTraceParams:
     prerise: bool = False
     prerise_gap: float = 2.0
     exclude_seam: bool = True
+    min_counts: float = 100.0
+    coverage: float = 0.9
+    auto_bintime: bool = False
 
     def window_kwargs(self) -> dict[str, Any]:
         """Fit-window arguments, as :meth:`FitParams.window_kwargs`."""
         return _window_kwargs(self)
+
+    def count_kwargs(self) -> dict[str, Any]:
+        """Photon-count check arguments of ``PTU.lifetime_trace``."""
+        return {"min_counts": self.min_counts or None, "coverage": float(self.coverage),
+                "auto_bintime": bool(self.auto_bintime)}
+
+    def bin_fit_values(self) -> dict[str, Any]:
+        """The settings shared with the FLID (for copying, see :data:`BIN_FIT_FIELDS`)."""
+        return {key: getattr(self, key) for key in BIN_FIT_FIELDS}
 
     def effective_bintime(self, trace: TraceParams) -> float:
         """The bin time used: ``bintime``, or that of the time trace."""
@@ -996,46 +1031,385 @@ def compute_roi_fits(handle: LoadedFile, params: TraceParams, fit: FitParams,
     return results, skipped
 
 
+# ------------------------------------------------------------- trigger ROIs
+def all_counts_top(signal: Signal) -> float:
+    """Upper count limit of an ROI that takes every time bin of ``signal``.
+
+    10 % above the trace maximum, so the box still holds every bin when its
+    count range is scaled to another bin time (counts of blinking emitters do
+    not grow exactly with the bin time).
+    """
+    top = float(np.max(signal.y)) if len(signal) else 0.0
+    return float(np.ceil(1.1 * (top + 1.0)))
+
+
+def trigger_rois(triggers: Sequence[tuple[int, float]], first: int, last: int, *,
+                 step: int = 0, start_offset: float = 0.0, end_offset: float = 0.0,
+                 y_max: float) -> tuple[list[dict[str, float]], int]:
+    """ROIs between laser triggers, e.g. trigger 2 to 3, 4 to 5, 6 to 7, ...
+
+    ``triggers`` are ``(number, time)`` pairs with the trigger numbers shown on
+    the time trace. The first window runs from trigger ``first`` to trigger
+    ``last``; with ``step > 0`` the next ones from ``first + step`` to
+    ``last + step`` and so on, as long as both triggers exist (``step=0``:
+    only the first window). Every window starts ``start_offset`` s after its
+    opening trigger and ends ``end_offset`` s before its closing one (e.g. to
+    leave out a switching transient); a window that leaves nothing is skipped.
+    All ROIs take the counts ``0`` to ``y_max`` (see :func:`all_counts_top`).
+
+    Returns ``(rois, number of skipped windows)``.
+    """
+    times = {int(n): float(t) for n, t in triggers}
+    for number in (first, last):
+        if number not in times:
+            raise ValueError(f"Trigger {number} is not inside the time trace.")
+    if last <= first:
+        raise ValueError("'To trigger' must come after 'From trigger'.")
+    if step < 0:
+        raise ValueError("The repeat step must be 0 (only once) or positive.")
+    if start_offset < 0 or end_offset < 0:
+        raise ValueError("The offsets must not be negative.")
+    rois: list[dict[str, float]] = []
+    skipped = 0
+    k = 0
+    while True:
+        opening, closing = first + k * step, last + k * step
+        if opening not in times or closing not in times:
+            break
+        lo, hi = times[opening] + start_offset, times[closing] - end_offset
+        if hi > lo:
+            rois.append({"x_min": lo, "x_max": hi, "y_min": 0.0, "y_max": float(y_max)})
+        else:
+            skipped += 1
+        if step == 0:
+            break
+        k += 1
+    return rois, skipped
+
+
+# --------------------------------------------------------- per-bin fit cache
+#: Fit-window settings each start mode actually uses (the others are ignored).
+_MODE_FIELDS = {"fraction": ("fraction", "smoothing"), "inflection": ("smoothing",),
+                "manual": ("start", "end")}
+
+
+def _freeze(value: Any) -> Any:
+    """Hashable, ``repr``-stable form of call arguments (objects by identity)."""
+    if isinstance(value, dict):
+        return tuple(sorted((str(k), _freeze(v)) for k, v in value.items()))
+    if isinstance(value, list | tuple):
+        return tuple(_freeze(v) for v in value)
+    if isinstance(value, np.ndarray):
+        return ("array", value.shape, tuple(_freeze(v) for v in value.ravel().tolist()))
+    if isinstance(value, np.generic):
+        return value.item()
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    # e.g. an IRF reader: the same object (a reloaded file is another one)
+    return (type(value).__name__, str(getattr(value, "filepath", "")), id(value))
+
+
+def _copy_signal(signal: Signal) -> Signal:
+    return Signal(signal.x.copy(), signal.y.copy(), signal.label, dict(signal.units),
+                  dict(signal.meta))
+
+
+class BinFitCache:
+    """Per-bin lifetime fits (``PTU.lifetime_trace``) of one file, for reuse.
+
+    The lifetime trace and the FLID fit the same time bins when their ROI,
+    bin time, fit settings, advanced fit settings, IRF/background and the
+    state of the file (detectors, lifetime shift, dark counts) agree; the
+    fits are then computed once. Entries are keyed by exactly these
+    arguments (:meth:`key`), so changing any of them computes anew; the
+    oldest of more than ``size`` entries are dropped.
+    """
+
+    def __init__(self, size: int = 64) -> None:
+        self.size = int(size)
+        self._items: dict[str, Signal] = {}
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    @staticmethod
+    def key(handle: LoadedFile, kwargs: dict[str, Any]) -> str:
+        """Key of a ``lifetime_trace(**kwargs)`` call; caller holds ``handle.lock``."""
+        kw = {k: v for k, v in kwargs.items() if k != "progress"}
+        mode = kw.get("mode", "fraction")
+        for name in ("fraction", "smoothing", "start", "end"):
+            if name not in _MODE_FIELDS.get(mode, (name,)):
+                kw.pop(name, None)
+        kw.setdefault("exclude_seam", True)
+        if not kw.get("prerise"):
+            kw.pop("prerise_gap", None)
+            kw["prerise"] = False
+        kw["min_counts"] = kw.get("min_counts") or None
+        ptu = handle.reader
+        state = {"reader": id(ptu), "path": str(handle.path),
+                 "dark_counts": float(ptu.dark_counts),
+                 "shift": float(ptu.lifetime_shift_ns),
+                 "channels": ptu.selected_channels, "alignment": alignment_text(handle)}
+        return repr(_freeze({"call": kw, "state": state}))
+
+    def get(self, key: str) -> Signal | None:
+        signal = self._items.pop(key, None)
+        if signal is None:
+            return None
+        self._items[key] = signal          # most recently used last
+        return _copy_signal(signal)
+
+    def put(self, key: str, signal: Signal) -> None:
+        self._items.pop(key, None)
+        self._items[key] = _copy_signal(signal)
+        while len(self._items) > self.size:
+            self._items.pop(next(iter(self._items)))
+
+
+def bin_fit_cache(handle: LoadedFile) -> BinFitCache:
+    """The :class:`BinFitCache` of ``handle`` (created on first use)."""
+    return handle.cache.setdefault("bin_fits", BinFitCache())
+
+
+def cached_lifetime_trace(handle: LoadedFile, **kwargs) -> tuple[Signal, bool]:
+    """``PTU.lifetime_trace(**kwargs)``, reused from :func:`bin_fit_cache` if possible.
+
+    Returns ``(signal, reused)``. The caller holds ``handle.lock`` and has
+    built the time trace (which sets the dark counts) before.
+    """
+    cache = bin_fit_cache(handle)
+    key = cache.key(handle, kwargs)
+    signal = cache.get(key)
+    if signal is not None:
+        progress = kwargs.get("progress")
+        if progress is not None:
+            n = int(len(signal))
+            progress(n, n)
+        return signal, True
+    signal = handle.reader.lifetime_trace(**kwargs)
+    cache.put(key, signal)
+    return signal, False
+
+
+class MultiProgress:
+    """Overall ``progress(done, total)`` in time bins over several backend calls.
+
+    Each call starts with an estimate of its bins, replaced by the true number
+    as soon as the backend reports it (it differs with the automatic bin time).
+    """
+
+    def __init__(self, progress: Callable[[int, int], Any] | None,
+                 estimates: Sequence[int]) -> None:
+        self.progress = progress
+        self.done = [0] * len(estimates)
+        self.totals = [max(int(n), 1) for n in estimates]
+
+    def part(self, k: int) -> Callable[[int, int], None]:
+        def report(done: int, total: int) -> None:
+            self.done[k], self.totals[k] = int(done), max(int(total), 1)
+            self.emit()
+        return report
+
+    def finish(self, k: int) -> None:
+        self.done[k] = self.totals[k]
+        self.emit()
+
+    def emit(self) -> None:
+        if self.progress is not None:
+            self.progress(sum(self.done), sum(self.totals))
+
+
+def rois_at_bintime(handle: LoadedFile, params: TraceParams,
+                    rois: Sequence[dict[str, float]],
+                    bintime: float) -> tuple[TraceResult, list[dict[str, float]], float]:
+    """Time trace at ``bintime`` and ``rois`` as fitted at it.
+
+    The ROIs were drawn at the bin time of ``params``: their count ranges are
+    scaled by the ratio of the bin times and their time windows limited to
+    the trace's. The lifetime trace and the FLID both prepare their ROIs
+    here, so equal settings give identical boxes (and reusable fits).
+    Returns ``(trace, rois, scale)``; caller holds ``handle.lock``.
+    """
+    scale = float(bintime) / float(params.bintime)
+    if scale != 1.0:
+        params = dataclasses.replace(params, bintime=float(bintime))
+    trace = compute_trace(handle, params)
+    return trace, [clip_roi(scale_roi(dict(r), scale), trace) for r in rois], scale
+
+
+#: Per-bin arrays of a lifetime trace (``meta``), joined by :func:`join_roi_traces`.
+_PER_BIN_META = ("counts", "taus", "amplitudes", "amplitudes_fit", "mle_fallback")
+
+
+def join_roi_traces(parts: Sequence[tuple[int, Signal]], label: str = "") -> Signal:
+    """Join the lifetime traces of several ROIs on one time axis.
+
+    ``parts`` are ``(0-based ROI index, signal)`` pairs. The time bins are
+    sorted by time; time between the ROIs is simply absent (no bins).
+    ``meta["roi_index"]`` gives the ROI of every bin, ``meta["rois"]`` the
+    boxes used (at the fitted bin time), ``meta["roi_bintimes"]`` and
+    ``meta["count_checks"]`` one entry per ROI. The other entries of ``meta``
+    are those of the first ROI.
+    """
+    if not parts:
+        raise ValueError("No ROI contained photons.")
+    signals = [s for _, s in parts]
+    first = signals[0]
+    x = np.concatenate([np.asarray(s.x, dtype=float) for s in signals])
+    order = np.argsort(x, kind="stable")
+    meta = dict(first.meta)
+    for key in _PER_BIN_META:
+        values = [s.meta.get(key) for s in signals]
+        if all(v is not None and len(v) == len(s) for v, s in zip(values, signals)):
+            meta[key] = np.concatenate([np.asarray(v) for v in values])[order]
+        else:
+            meta.pop(key, None)
+    meta["roi_index"] = np.concatenate(
+        [np.full(len(s), i, dtype=int) for i, s in parts])[order]
+    meta["rois"] = [dict(s.meta.get("roi") or {}) for s in signals]
+    meta["roi_numbers"] = [i + 1 for i, _ in parts]
+    meta["roi_bintimes"] = [float(s.meta.get("bintime", np.nan)) for s in signals]
+    meta["count_checks"] = [s.meta.get("count_check") for s in signals]
+    meta.pop("roi", None)
+    meta.pop("count_check", None)
+    y = np.concatenate([np.asarray(s.y, dtype=float) for s in signals])[order]
+    return Signal(x[order], y, label=label or first.label, units=dict(first.units),
+                  meta=meta)
+
+
 def compute_lifetime_trace(handle: LoadedFile, params: TraceParams,
                            lt: LifetimeTraceParams,
                            progress: Callable[[int, int], Any] | None = None, *,
                            rois: Sequence[dict[str, float]] = (),
                            options: FitOptions | None = None,
                            irf_kwargs: dict[str, Any] | None = None) -> Signal:
-    """Mean fitted lifetime per time bin within the trace's (or an ROI's) window.
+    """Mean fitted lifetime per time bin within the trace's window, one ROI or all ROIs.
 
     The fit window is the lifetime trace's own (``lt.window_kwargs()``), the
     bin time ``lt.effective_bintime(params)``; an ROI's count range is scaled
-    from the time trace's bin time to it.
+    from the time trace's bin time to it (:func:`rois_at_bintime`).
     ``irf_kwargs`` are extra per-bin arguments from the last lifetime fit:
     :func:`irf_trace_kwargs` switches the per-bin fits to IRF reconvolution,
     :func:`background_trace_kwargs` sets the background of the tail fits.
+
+    ROI fits come from (and go to) the file's :func:`bin_fit_cache`, shared
+    with the FLIDs: ``meta["reused_rois"]`` lists the 0-based ROIs whose fits
+    were reused. With ``lt.all_rois`` every ROI is fitted on its own and the
+    results are joined (:func:`join_roi_traces`); ROIs without photons are
+    listed in ``meta["skipped_rois"]`` as ``(index, reason)``.
     """
     options = options or FitOptions()
     options.validate()
-    kwargs = {**lt.window_kwargs(), **options.fit_kwargs(lt.n_exp, per_bin=True),
-              **(irf_kwargs or {})}
+    kwargs = {**lt.window_kwargs(), **lt.count_kwargs(),
+              **options.fit_kwargs(lt.n_exp, per_bin=True), **(irf_kwargs or {}),
+              "n_exp": lt.n_exp, "bins": lt.bins, "laser_pulse": params.laser_pulse}
     # MLE fallbacks are logged by the tab from meta["mle_fallback"].
     with handle.lock, warnings.catch_warnings():
         warnings.simplefilter("ignore", MLEFallbackWarning)
         ptu = handle.reader
         bintime = lt.effective_bintime(params)
-        if lt.roi is None:
+        if not lt.all_rois and lt.roi is None:
             tstart, tend = _window(handle, params)
             ptu.dark_counts = float(params.dark_counts)
-            return ptu.lifetime_trace(x_min=tstart, x_max=tend, bintime=bintime,
-                                      n_exp=lt.n_exp, bins=lt.bins,
-                                      laser_pulse=params.laser_pulse, progress=progress,
-                                      **kwargs)
-        if not 0 <= lt.roi < len(rois):
-            raise ValueError(f"ROI {lt.roi + 1} does not exist ({len(rois)} ROI(s) drawn).")
-        trace = compute_trace(handle, params)
-        roi = scale_roi(clip_roi(rois[lt.roi], trace), bintime / float(params.bintime))
-        signal = ptu.lifetime_trace(roi=roi, bintime=bintime, n_exp=lt.n_exp,
-                                    bins=lt.bins, laser_pulse=params.laser_pulse,
-                                    progress=progress, **kwargs)
-    signal.label = f"{signal.label} ROI {lt.roi + 1}"
+            signal, reused = cached_lifetime_trace(handle, x_min=tstart, x_max=tend,
+                                                   bintime=bintime, progress=progress,
+                                                   **kwargs)
+            signal.meta["reused_rois"] = []
+            signal.meta["whole_window_reused"] = reused
+            return signal
+        if lt.all_rois:
+            if not rois:
+                raise ValueError("No ROIs drawn: draw ROIs or choose another region.")
+            indices = list(range(len(rois)))
+        else:
+            if not 0 <= lt.roi < len(rois):
+                raise ValueError(f"ROI {lt.roi + 1} does not exist ({len(rois)} ROI(s) drawn).")
+            indices = [lt.roi]
+        trace, scaled, _scale = rois_at_bintime(handle, params, rois, bintime)
+        tracker = MultiProgress(progress, [int(np.count_nonzero(roi_mask(trace.signal,
+                                                                         [scaled[i]])))
+                                           for i in indices])
+        parts: list[tuple[int, Signal]] = []
+        reused: list[int] = []
+        skipped: list[tuple[int, str]] = []
+        for k, i in enumerate(indices):
+            try:
+                signal, hit = cached_lifetime_trace(handle, roi=scaled[i], bintime=bintime,
+                                                    progress=tracker.part(k), **kwargs)
+            except ValueError as exc:   # e.g. an ROI without photons
+                if not lt.all_rois:
+                    raise
+                skipped.append((i, str(exc)))
+                tracker.finish(k)
+                continue
+            tracker.finish(k)
+            parts.append((i, signal))
+            if hit:
+                reused.append(i)
+    stem = handle.reader.filepath.stem
+    if lt.all_rois:
+        if not parts:
+            raise ValueError("None of the ROIs contained photons.")
+        signal = join_roi_traces(parts, f"{stem} mean lifetime all ROIs")
+        signal.meta["skipped_rois"] = skipped
+    else:
+        signal = parts[0][1]
+        signal.label = f"{signal.label} ROI {lt.roi + 1}"
+    signal.meta["reused_rois"] = reused
     return signal
+
+
+def roi_numbers_text(indices: Sequence[int]) -> str:
+    """``"ROI 1–3, 5"`` for the 0-based ROI ``indices``."""
+    numbers = sorted({int(i) + 1 for i in indices})
+    runs: list[str] = []
+    k = 0
+    while k < len(numbers):
+        j = k
+        while j + 1 < len(numbers) and numbers[j + 1] == numbers[j] + 1:
+            j += 1
+        runs.append(str(numbers[k]) if j == k else f"{numbers[k]}–{numbers[j]}")
+        k = j + 1
+    return ("ROIs " if len(numbers) > 1 else "ROI ") + ", ".join(runs)
+
+
+def bin_fit_differences(lt: LifetimeTraceParams, flid: Any,
+                        trace: TraceParams) -> list[str]:
+    """Settings in which the lifetime trace and the FLID fit differently.
+
+    ``flid`` is a ``models.flid.FlidParams``. An empty list means both fit the
+    same ROI identically, so they reuse each other's fits (the regions and
+    the FLID's map settings may still differ). Settings that the chosen fit
+    start does not use are not compared.
+    """
+    if flid.method == "mean_arrival":
+        return ["the FLID uses the mean arrival time (no fits)"]
+    names = {"bintime": "bin time", "n_exp": "exponentials", "bins": "lifetime binning",
+             "mode": "fit start", "fraction": "edge fraction", "smoothing": "edge smoothing",
+             "start": "window start", "end": "window end", "prerise": "before the rise",
+             "prerise_gap": "gap before maximum", "exclude_seam": "seam bins",
+             "min_counts": "photons per bin", "coverage": "coverage",
+             "auto_bintime": "automatic bin time"}
+    differ = []
+    for name in BIN_FIT_FIELDS:
+        mine, theirs = getattr(lt, name), getattr(flid, name)
+        if name == "bintime":
+            try:
+                mine, theirs = lt.effective_bintime(trace), flid.effective_bintime(trace)
+            except ValueError:
+                pass
+        elif name in ("fraction", "smoothing", "start", "end"):
+            if lt.mode != flid.mode or name not in _MODE_FIELDS.get(lt.mode, (name,)):
+                continue
+        elif name == "prerise_gap" and not (lt.prerise and flid.prerise):
+            continue
+        elif name in ("coverage", "auto_bintime") and not (lt.min_counts and flid.min_counts):
+            continue
+        elif name == "min_counts":
+            mine, theirs = mine or None, theirs or None
+        if mine != theirs:
+            differ.append(names[name])
+    return differ
 
 
 def irf_trace_kwargs(fit: FitResult | None, source: str,
@@ -1565,6 +1939,10 @@ def lifetime_trace_payload(signal: Signal, source: str, params: TraceParams,
     amps = np.asarray(signal.meta.get("amplitudes", np.empty((len(signal), 0))))
     amps_fit = signal.meta.get("amplitudes_fit")
     columns = [signal]
+    roi_index = signal.meta.get("roi_index")
+    if roi_index is not None and len(roi_index) == len(signal):
+        columns.append(Signal(signal.x, np.asarray(roi_index, dtype=float) + 1, label="roi",
+                              units={"x": "s", "y": ""}))
     counts = signal.meta.get("counts")
     if counts is not None and len(counts) == len(signal):
         columns.append(Signal(signal.x, np.asarray(counts, dtype=float), label="counts",
@@ -1585,13 +1963,22 @@ def lifetime_trace_payload(signal: Signal, source: str, params: TraceParams,
         # Background of the per-bin tail fits, from the last lifetime fit.
         parameters["background_rate_per_s_and_bin"] = float(signal.meta["background_rate"])
     parameters["bintime_s"] = float(signal.meta.get("bintime", lt.effective_bintime(params)))
-    if lt.roi is not None and 0 <= lt.roi < len(rois):
+    note = ("Empty lifetime cells are time bins without photons, outside the ROI or "
+            "with a failed fit.")
+    if lt.all_rois:
+        numbers = signal.meta.get("roi_numbers", [])
+        parameters["rois"] = [dict(rois[n - 1]) for n in numbers if 0 < n <= len(rois)]
+        # the boxes actually used, at the lifetime trace's bin time(s)
+        parameters["rois_scaled"] = signal.meta.get("rois")
+        parameters["roi_bintimes_s"] = signal.meta.get("roi_bintimes")
+        parameters["skipped_rois"] = [i + 1 for i, _ in signal.meta.get("skipped_rois", [])]
+        note += (" Every ROI was fitted on its own (own fit window); the 'roi' column "
+                 "gives its number. Time outside the ROIs has no rows.")
+    elif lt.roi is not None and 0 <= lt.roi < len(rois):
         parameters["roi"] = dict(rois[lt.roi])
         # the count range actually used, at the lifetime trace's bin time
         parameters["roi_scaled"] = signal.meta.get("roi")
     meta = build_metadata(
-        "PTU lifetime trace", sources=[source], parameters=parameters,
-        note="Empty lifetime cells are time bins without photons, outside the ROI or "
-             "with a failed fit.",
+        "PTU lifetime trace", sources=[source], parameters=parameters, note=note,
     )
     return ExportPayload(meta, columns, default_name=signal.label.replace(" ", "_"))

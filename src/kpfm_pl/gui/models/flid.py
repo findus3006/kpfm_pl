@@ -31,12 +31,15 @@ from ...ptu import flid_map
 from ..export import ExportPayload, build_metadata, describe_meta
 from .files import LoadedFile
 from .ptu import (
+    BIN_FIT_FIELDS,
     FitOptions,
+    MultiProgress,
     TraceParams,
     TraceResult,
+    cached_lifetime_trace,
     clip_roi,
-    compute_trace,
     roi_mask,
+    rois_at_bintime,
     scale_roi,
 )
 
@@ -180,6 +183,10 @@ class FlidParams:
             raise ValueError(f"Unknown FLID method {self.method!r}.")
         return [self.method]
 
+    def bin_fit_values(self) -> dict[str, Any]:
+        """The settings shared with the lifetime trace (``models.ptu.BIN_FIT_FIELDS``)."""
+        return {key: getattr(self, key) for key in BIN_FIT_FIELDS}
+
     def same_lifetimes(self, other: FlidParams) -> bool:
         """``True`` when ``other`` only differs in map settings (:data:`MAP_FIELDS`)."""
         mine = {k: v for k, v in asdict(self).items() if k not in MAP_FIELDS}
@@ -244,6 +251,9 @@ class FlidResult:
     #: Factor applied to the ROIs' count ranges (FLID bin time / time-trace
     #: bin time); ``trace`` is computed at the FLID bin time.
     roi_scale: float = 1.0
+    #: Entry indices whose per-bin fits were reused (``models.ptu.bin_fit_cache``),
+    #: e.g. from a lifetime trace with the same settings.
+    reused: list[int] = field(default_factory=list)
 
     def entry_name(self, entry: FlidEntry) -> str:
         """Display name of ``entry``: its ROI, or the window it stands for."""
@@ -340,32 +350,8 @@ def count_check_text(check: dict[str, Any] | None) -> str | None:
             "automatic bin time.")
 
 
-class _Progress:
-    """Overall ``progress(done, total)`` in time bins over several backend calls.
-
-    Each call starts with an estimate of its bins, replaced by the true number
-    as soon as the backend reports it (it differs with the automatic bin time).
-    """
-
-    def __init__(self, progress: Callable[[int, int], Any] | None,
-                 estimates: Sequence[int]) -> None:
-        self.progress = progress
-        self.done = [0] * len(estimates)
-        self.totals = [max(int(n), 1) for n in estimates]
-
-    def part(self, k: int) -> Callable[[int, int], None]:
-        def report(done: int, total: int) -> None:
-            self.done[k], self.totals[k] = int(done), max(int(total), 1)
-            self.emit()
-        return report
-
-    def finish(self, k: int) -> None:
-        self.done[k] = self.totals[k]
-        self.emit()
-
-    def emit(self) -> None:
-        if self.progress is not None:
-            self.progress(sum(self.done), sum(self.totals))
+#: Kept for compatibility; the class now lives in ``models.ptu``.
+_Progress = MultiProgress
 
 
 def _selected_bins(trace: TraceResult, roi: dict[str, float]) -> int:
@@ -409,13 +395,11 @@ def compute_flids(handle: LoadedFile, trace_params: TraceParams, params: FlidPar
     options.validate()
     fit_kwargs = options.fit_kwargs(params.n_exp, per_bin=True)
     bintime = params.effective_bintime(trace_params)
-    roi_scale = bintime / float(trace_params.bintime)
-    if roi_scale != 1.0:
-        # The ROIs were drawn on the trace at its bin time.
-        rois = scale_rois(rois, roi_scale)
-        trace_params = dataclasses.replace(trace_params, bintime=bintime)
     with handle.lock:
-        trace = compute_trace(handle, trace_params)
+        # The ROIs were drawn on the trace at its bin time: scaled and clipped
+        # exactly as for the lifetime trace, so their fits can be shared.
+        trace, rois, roi_scale = rois_at_bintime(handle, trace_params, rois, bintime)
+        trace_params = trace.params
         intensity_range = params.intensity_range(trace.signal)
         fallback = False
         if params.region == "window":
@@ -424,11 +408,11 @@ def compute_flids(handle: LoadedFile, trace_params: TraceParams, params: FlidPar
             if not 0 <= params.roi < len(rois):
                 raise ValueError(f"ROI {params.roi + 1} does not exist "
                                  f"({len(rois)} ROI(s) drawn).")
-            selected = [(params.roi, clip_roi(dict(rois[params.roi]), trace))]
+            selected = [(params.roi, dict(rois[params.roi]))]
         elif params.region == "each":
             fallback = not rois
             selected = ([(0, default_roi(trace))] if fallback
-                        else [(i, clip_roi(dict(r), trace)) for i, r in enumerate(rois)])
+                        else [(i, dict(r)) for i, r in enumerate(rois)])
         else:
             raise ValueError(f"Unknown FLID region {params.region!r}.")
 
@@ -436,7 +420,7 @@ def compute_flids(handle: LoadedFile, trace_params: TraceParams, params: FlidPar
         common = {"bintime": trace_params.bintime, "min_counts": params.min_counts or None,
                   "coverage": params.coverage, "auto_bintime": params.auto_bintime,
                   "laser_pulse": trace_params.laser_pulse, **params.window_kwargs()}
-        tracker = _Progress(progress, [_selected_bins(trace, roi)
+        tracker = MultiProgress(progress, [_selected_bins(trace, roi)
                                        for _, roi in selected for _ in methods])
         result = FlidResult([], [], trace, params, lifetime_range, intensity_range,
                             str(handle.path), fallback, options=options,
@@ -456,10 +440,12 @@ def compute_flids(handle: LoadedFile, trace_params: TraceParams, params: FlidPar
                     warnings.simplefilter("ignore", MLEFallbackWarning)
                     for part, method in zip(parts, methods):
                         if method == "fit":
-                            traces[method] = ptu.lifetime_trace(
-                                roi=roi, n_exp=params.n_exp, bins=params.bins,
+                            traces[method], hit = cached_lifetime_trace(
+                                handle, roi=roi, n_exp=params.n_exp, bins=params.bins,
                                 progress=tracker.part(part), **common, **fit_kwargs,
                                 **params.prerise_kwargs(), **(irf_kwargs or {}))
+                            if hit:
+                                result.reused.append(i)
                         else:
                             traces[method] = ptu.arrival_time_trace(
                                 roi=roi, truncation_correction=params.truncation_correction,

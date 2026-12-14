@@ -35,6 +35,9 @@ class LoadedFile:
     path: Path
     reader: Any
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    #: Results that belong to this reader only (e.g. the per-bin fits of
+    #: ``models.ptu.BinFitCache``); they go away together with the file.
+    cache: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
     def name(self) -> str:

@@ -184,6 +184,21 @@ def _summary_tooltip(key: str) -> str:
     return ""
 
 
+def _add_count_check(f: ParamForm, auto_tooltip: str) -> None:
+    """Photons-per-bin check fields (lifetime trace and FLID; coverage in %)."""
+    f.add_heading("Photons per time bin")
+    f.add_float("min_counts", "At least", 100.0, maximum=1e7, step=10, decimals=0,
+                suffix=" photons", tooltip="Photons a time bin should hold for a "
+                                           "reliable lifetime. 0 disables the check.")
+    f.add_float("coverage", "in", 90.0, minimum=1.0, maximum=100.0, step=5, decimals=0,
+                suffix=" % of the bins",
+                tooltip="Fraction of the fitted time bins (per ROI) that must reach the "
+                        "photon number (50 % = the median). Otherwise the log suggests a "
+                        "larger bin time.")
+    f.add_bool("auto_bintime", "Bin time", False, text="automatic (per ROI)",
+               tooltip=auto_tooltip)
+
+
 def _chi_colour(chi: float) -> QColor | None:
     if not np.isfinite(chi):
         return None
@@ -560,6 +575,35 @@ class PTUTab(BaseTab):
         self.roi_editor = RoiEditor(self.ctx, self.trace_plot, layout, self)
         self.roi_editor.changed.connect(self._rois_changed)
         self.roi_list = self.roi_editor.list
+        f = self.trigger_roi_form = ParamForm()
+        f.add_heading("ROIs between laser triggers",
+                      tooltip="Add ROIs that run from one laser trigger to another, "
+                              "repeated over the trace (e.g. trigger 2 to 3, 4 to 5, ...). "
+                              "They take all count levels. Numbers as in the plot.")
+        f.add_choice("first", "From trigger", [],
+                     tooltip="Opening trigger of the first ROI.")
+        f.add_choice("last", "To trigger", [],
+                     tooltip="Closing trigger of the first ROI.")
+        f.add_int("step", "Repeat every", 2, minimum=0, maximum=100000, suffix=" triggers",
+                  tooltip="The next ROI starts this many triggers later (2: trigger 2–3, "
+                          "4–5, 6–7, ...), up to the last trigger in the trace. "
+                          "0: only the first ROI.")
+        f.add_float("start_offset", "Skip after opening", 0.0, maximum=1e5, step=0.1,
+                    decimals=3, suffix=" s",
+                    tooltip="Every ROI starts this long after its opening trigger, e.g. "
+                            "to leave out a switching transient.")
+        f.add_float("end_offset", "Stop before closing", 0.0, maximum=1e5, step=0.1,
+                    decimals=3, suffix=" s",
+                    tooltip="Every ROI ends this long before its closing trigger.")
+        f.changed.connect(self._update_trigger_roi_note)
+        layout.addWidget(f)
+        self.trigger_roi_note = self._small("")
+        layout.addWidget(self.trigger_roi_note)
+        self.trigger_roi_button = self.add_button(
+            layout, "Add ROIs from triggers", self.add_trigger_rois,
+            tooltip="Add the ROIs described above to the list (existing ROIs are kept; "
+                    "'Clear all' removes them).")
+        self._chosen_roi_triggers: dict[str, int | None] = {"first": None, "last": None}
 
     def _build_state_group(self) -> None:
         layout = self.add_group("On/off states", collapsible=True, collapsed=True)
@@ -642,8 +686,9 @@ class PTUTab(BaseTab):
         f = self.lt_form = ParamForm()
         f.add_choice("region", "Region", self._region_options(), "all",
                      tooltip="Region of the lifetime trace only (FLID has its own): the "
-                             "whole time window of the trace, or only the time bins "
-                             "inside one ROI.")
+                             "whole time window of the trace, only the time bins inside "
+                             "one ROI, or all ROIs (each fitted on its own and shown on "
+                             "the real time axis; time outside the ROIs is left out).")
         f.add_optional_float("bintime", "Bin time", 0.5, default=0.5, minimum=1e-3,
                              maximum=600, step=0.1, decimals=3, suffix=" s",
                              auto_text="as the time trace", tooltip=_BINTIME_TOOLTIP)
@@ -676,15 +721,25 @@ class PTUTab(BaseTab):
                     decimals=2, suffix=" ns", tooltip=_PRERISE_GAP_TOOLTIP)
         f.add_bool("exclude_seam", "Seam bins", True, text="leave out (auto-detected)",
                    tooltip=_SEAM_TOOLTIP)
+        _add_count_check(f, "When an ROI (or the window) fails the check, fit it with "
+                            "the suggested larger bin time (an ROI's count range is "
+                            "scaled along). The displayed trace keeps its bin time.")
         f.changed.connect(self._update_lt_fields)
         layout.addWidget(f)
         self.lt_note = self._small("")
         layout.addWidget(self.lt_note)
+        self.lt_same = self._small("")
+        layout.addWidget(self.lt_same)
         self._update_lt_fields()
         self.add_button(layout, "Copy fit window from 'Lifetime fit'", self.copy_lt_window,
                         tooltip="Use the fit start, edge fraction, smoothing, start/end, the "
                                 "'before the rise' and the seam setting of the 'Lifetime "
                                 "fit' group for the lifetime trace.")
+        self.add_button(layout, "Copy settings from 'FLID'", self.copy_lt_from_flid,
+                        tooltip="Use the bin time, exponentials, lifetime binning, fit "
+                                "window and photon-count check of the FLID group. With "
+                                "equal settings the per-bin fits of an ROI are computed "
+                                "once and shared by the lifetime trace and the FLID.")
         self.lt_button = self.add_button(layout, "Compute lifetime trace",
                                          self.run_lifetime_trace)
 
@@ -749,20 +804,10 @@ class PTUTab(BaseTab):
         f.add_bool("exclude_seam", "Seam bins", True, text="leave out (auto-detected)",
                    tooltip=_SEAM_TOOLTIP)
 
-        f.add_heading("Photons per time bin")
-        f.add_float("min_counts", "At least", 100.0, maximum=1e7, step=10, decimals=0,
-                    suffix=" photons", tooltip="Photons a time bin should hold for a "
-                                               "reliable lifetime. 0 disables the check.")
-        f.add_float("coverage", "in", 90.0, minimum=1.0, maximum=100.0, step=5, decimals=0,
-                    suffix=" % of the bins",
-                    tooltip="Fraction of the mapped time bins that must reach the photon "
-                            "number (50 % = the median). Otherwise the log suggests a "
-                            "larger bin time for that ROI.")
-        f.add_bool("auto_bintime", "Bin time", False, text="automatic (per ROI)",
-                   tooltip="When an ROI fails the check, compute its FLID with the "
-                           "suggested larger bin time (the ROI's count range and the "
-                           "counts axis are scaled along). The displayed trace keeps its "
-                           "bin time.")
+        _add_count_check(f, "When an ROI fails the check, compute its FLID with the "
+                            "suggested larger bin time (the ROI's count range and the "
+                            "counts axis are scaled along). The displayed trace keeps its "
+                            "bin time.")
 
         f.add_heading("Map", tooltip="These settings redraw the maps instantly, without "
                                      "fitting again.")
@@ -797,10 +842,17 @@ class PTUTab(BaseTab):
                                             "(e.g. against the shot-noise width).")
         f.changed.connect(self._flid_form_changed)
         layout.addWidget(f)
+        self.flid_same = self._small("")
+        layout.addWidget(self.flid_same)
         self.add_button(layout, "Copy fit window from 'Lifetime fit'", self.copy_fit_window,
                         tooltip="Use the fit start, edge fraction, smoothing, start/end, the "
                                 "'before the rise' and the seam setting of the 'Lifetime "
                                 "fit' group for the FLIDs.")
+        self.add_button(layout, "Copy settings from 'Lifetime trace'", self.copy_flid_from_lt,
+                        tooltip="Use the bin time, exponentials, lifetime binning, fit "
+                                "window and photon-count check of the lifetime trace. With "
+                                "equal settings the per-bin fits of an ROI are computed "
+                                "once and shared by the lifetime trace and the FLID.")
         self.flid_button = self.add_button(
             layout, "Compute FLIDs", self.run_flids, primary=True,
             tooltip="Compute the lifetime of every time bin of every ROI and build the "
@@ -824,6 +876,7 @@ class PTUTab(BaseTab):
         self._refresh_export_rois()
         self._update_flid_fields()
         self._update_flid_note()
+        self._update_same_note()
 
     # ------------------------------------------------------------------ IRF
     def _build_irf_controls(self, layout) -> None:
@@ -1002,6 +1055,9 @@ class PTUTab(BaseTab):
         f.set_row_visible("start", mode == "manual")
         f.set_row_visible("end", mode == "manual")
         f.set_row_visible("prerise_gap", bool(f.value("prerise")))
+        f.set_row_visible("coverage", bool(f.value("min_counts")))
+        f.set_row_visible("auto_bintime", bool(f.value("min_counts")))
+        self._update_same_note()
         self.lt_note.setText(
             "Region, bin time and fit window apply to the lifetime trace only. "
             + self._bintime_text(f.value("bintime"))
@@ -1044,6 +1100,7 @@ class PTUTab(BaseTab):
         """Map settings redraw the FLIDs at once; other settings need 'Compute FLIDs'."""
         self._update_flid_fields()
         self._update_flid_note()
+        self._update_same_note()
         result = self.flid_result
         if result is None:
             return
@@ -1062,6 +1119,47 @@ class PTUTab(BaseTab):
     def copy_lt_window(self) -> None:
         self.lt_form.set_values(self.fit_params().window_values())
 
+    def copy_lt_from_flid(self) -> None:
+        """Give the lifetime trace the per-bin fit settings of the FLID."""
+        values = self.flid_params().bin_fit_values()
+        values["coverage"] *= 100.0
+        self.lt_form.set_values(values)
+
+    def copy_flid_from_lt(self) -> None:
+        """Give the FLID the per-bin fit settings of the lifetime trace."""
+        values = self.lt_params().bin_fit_values()
+        values["coverage"] *= 100.0
+        if self.flid_form.value("method") == "mean_arrival":
+            self.flid_form.set_value("method", "fit")
+        self.flid_form.set_values(values)
+
+    def _update_same_note(self) -> None:
+        """Green note when the lifetime trace and the FLID fit the time bins alike."""
+        if not hasattr(self, "flid_same"):
+            return
+        try:
+            differ = model.bin_fit_differences(self.lt_params(), self.flid_params(),
+                                               self._trace_params_for_note())
+        except (ValueError, TypeError):
+            differ = ["invalid settings"]
+        if not differ:
+            text = ("✓ Same fit settings as the {}: the per-bin fits of an ROI are "
+                    "computed once and reused by both.")
+            style = f"color: {_VERDICT_COLOURS['good']}; font-weight: bold;"
+        else:
+            text = ("Fit settings differ from the {}: " + ", ".join(differ) + ". "
+                    "'Copy settings from …' makes them equal, so the fits can be reused.")
+            style = "color: palette(placeholder-text);"
+        for label, other in ((self.lt_same, "FLID"), (self.flid_same, "lifetime trace")):
+            label.setText(text.format(other))
+            label.setStyleSheet(style)
+
+    def _trace_params_for_note(self) -> model.TraceParams:
+        """Bin time of the displayed trace (the ROIs' reference) for comparisons."""
+        if self.trace is not None:
+            return self.trace.params
+        return model.TraceParams(bintime=float(self.trace_form.value("bintime")))
+
     def _trace_bintime(self) -> float:
         return self.trace.params.bintime if self.trace else self.trace_form.value("bintime")
 
@@ -1075,8 +1173,10 @@ class PTUTab(BaseTab):
 
     def _region_options(self) -> list[tuple[str, str]]:
         rois = self.roi_editor.rois if hasattr(self, "roi_editor") else []
-        return [("all", "Whole time window")] + [(f"roi:{i + 1}", f"ROI {i + 1}")
-                                                 for i in range(len(rois))]
+        options = [("all", "Whole time window")]
+        if rois:
+            options.append(("rois", "All ROIs (each fitted on its own)"))
+        return options + [(f"roi:{i + 1}", f"ROI {i + 1}") for i in range(len(rois))]
 
     def _flid_region_options(self) -> list[tuple[str, str]]:
         rois = self.roi_editor.rois if hasattr(self, "roi_editor") else []
@@ -1117,8 +1217,73 @@ class PTUTab(BaseTab):
 
     def _set_enabled(self, enabled: bool) -> None:
         for button in (self.trace_button, self.fit_button, self.lt_button,
-                       self.flid_button, self.roi_editor.add_button):
+                       self.flid_button, self.roi_editor.add_button,
+                       self.trigger_roi_button):
             button.setEnabled(enabled)
+
+    # ---------------------------------------------------------- trigger ROIs
+    def _fill_roi_triggers(self) -> None:
+        """Offer the triggers of the displayed trace for ROIs between triggers."""
+        f = self.trigger_roi_form
+        for key in self._chosen_roi_triggers:
+            if f.value(key) is not None:
+                self._chosen_roi_triggers[key] = f.value(key)
+        numbers = [n for n, _ in self._trigger_numbers()] if self.trace else []
+        options = [(n, f"Trigger {n}") for n in numbers]
+        defaults = {"first": numbers[0] if numbers else None,
+                    "last": numbers[1] if len(numbers) > 1 else None}
+        for key in self._chosen_roi_triggers:
+            f.set_choices(key, options)
+            chosen = self._chosen_roi_triggers[key]
+            f.set_value(key, chosen if chosen in numbers else defaults[key])
+        self._update_trigger_roi_note()
+
+    def _trigger_roi_args(self) -> dict:
+        v = self.trigger_roi_form.values()
+        if v["first"] is None or v["last"] is None:
+            raise ValueError("The displayed time trace has fewer than two laser triggers.")
+        return {"first": int(v["first"]), "last": int(v["last"]), "step": int(v["step"]),
+                "start_offset": float(v["start_offset"]),
+                "end_offset": float(v["end_offset"])}
+
+    def _trigger_rois(self) -> tuple[list[dict[str, float]], int]:
+        if self.trace is None:
+            raise ValueError("Compute the time trace first.")
+        return model.trigger_rois(self._trigger_numbers(), **self._trigger_roi_args(),
+                                  y_max=model.all_counts_top(self.trace.signal))
+
+    def _update_trigger_roi_note(self) -> None:
+        if not hasattr(self, "trigger_roi_note"):
+            return
+        try:
+            rois, skipped = self._trigger_rois()
+        except ValueError as exc:
+            self.trigger_roi_note.setText(str(exc))
+            return
+        text = f"{len(rois)} ROI(s): " + ", ".join(
+            f"{r['x_min']:.1f}–{r['x_max']:.1f} s" for r in rois[:4])
+        if len(rois) > 4:
+            text += ", …"
+        if skipped:
+            text += f" ({skipped} window(s) shorter than the offsets left out)"
+        self.trigger_roi_note.setText(text)
+
+    def add_trigger_rois(self) -> None:
+        """Add the ROIs between laser triggers to the ROI list."""
+        try:
+            rois, skipped = self._trigger_rois()
+        except ValueError as exc:
+            self.ctx.log.warning(f"No ROIs added: {exc}")
+            return
+        if not rois:
+            self.ctx.log.warning("No ROIs added: every window is shorter than the offsets.")
+            return
+        self.set_rois([*self.rois, *rois])
+        a = self._trigger_roi_args()
+        self.ctx.log.info(f"Added {len(rois)} ROI(s) from trigger {a['first']} to "
+                          f"{a['last']}, every {a['step']} trigger(s)"
+                          + (f"; {skipped} too short window(s) left out." if skipped
+                             else "."))
 
     def _show_options(self) -> None:
         self.options_label.setText(f"Advanced: {describe_options(self.fit_options)}")
@@ -1201,8 +1366,9 @@ class PTUTab(BaseTab):
     def lt_params(self) -> model.LifetimeTraceParams:
         v = self.lt_form.values()
         region = v.pop("region") or "all"
-        roi = None if region == "all" else int(region[4:]) - 1
-        return model.LifetimeTraceParams(roi=roi, **v)
+        roi = int(region[4:]) - 1 if region.startswith("roi:") else None
+        v["coverage"] = v["coverage"] / 100.0
+        return model.LifetimeTraceParams(roi=roi, all_rois=region == "rois", **v)
 
     def flid_params(self) -> flid_model.FlidParams:
         v = self.flid_form.values()
@@ -1240,6 +1406,7 @@ class PTUTab(BaseTab):
         self.roi_editor.detach()
         self.roi_editor.set_rois([])
         self._fill_triggers()
+        self._fill_roi_triggers()
         self._refresh_export_rois()
         if handle is None:
             self.file_label.setText("No PTU file loaded.")
@@ -1304,6 +1471,8 @@ class PTUTab(BaseTab):
             self.ctx.log.info(f"Bin time changed: ROI count ranges scaled by {factor:g}.")
         self._fill_triggers()
         self._draw_trace()
+        self._fill_roi_triggers()
+        self._update_same_note()
         self._publish_rois()
         # A new trace (other bin time or window) invalidates the previous fit.
         self.fits = []
@@ -1506,9 +1675,24 @@ class PTUTab(BaseTab):
         self.lifetime = value
         signal, _source, params, lt = value[:4]
         bintime = float(signal.meta.get("bintime", params.bintime))
-        if lt.roi is not None and bintime != params.bintime:
+        if lt.all_rois:
+            bintimes = signal.meta.get("roi_bintimes", [])
+            if any(b != params.bintime for b in bintimes):
+                self.ctx.log.info(
+                    "Lifetime trace bin time " + ", ".join(sorted({f"{b:g} s" for b in bintimes}))
+                    + ": ROI count ranges scaled by the ratio to the trace's "
+                    f"{params.bintime:g} s.")
+            for index, message in signal.meta.get("skipped_rois", []):
+                self.ctx.log.warning(f"Lifetime trace: ROI {index + 1} skipped: {message}")
+        elif lt.roi is not None and bintime != params.bintime:
             self.ctx.log.info(f"Lifetime trace bin time {bintime:g} s: count range of "
                               f"ROI {lt.roi + 1} scaled by {bintime / params.bintime:g}.")
+        reused = signal.meta.get("reused_rois") or []
+        if reused:
+            self.ctx.log.info(f"Lifetime trace: per-bin fits of {model.roi_numbers_text(reused)} "
+                              "reused (same settings as before, e.g. the FLID).")
+        elif signal.meta.get("whole_window_reused"):
+            self.ctx.log.info("Lifetime trace: per-bin fits reused (same settings as before).")
         fallback = model.bin_fallback_text(value[0])
         if fallback:
             self.ctx.log.warning(f"Lifetime trace: {fallback}")
@@ -1554,6 +1738,12 @@ class PTUTab(BaseTab):
                               f"ranges scaled by {result.roi_scale:g}.")
         for index, _roi, message in result.skipped:
             self.ctx.log.warning(f"ROI {index + 1} skipped: {message}")
+        if result.reused:
+            names = (model.roi_numbers_text(result.reused)
+                     if not result.fallback and result.params.region != "window"
+                     else "the window")
+            self.ctx.log.info(f"FLID: per-bin fits of {names} reused (same settings as "
+                              "before, e.g. the lifetime trace).")
         for entry in result.entries:
             name = result.entry_name(entry)
             bintime = (f" at {entry.bintime:g} s bins (automatic)"
@@ -1828,15 +2018,25 @@ class PTUTab(BaseTab):
         panel.clear()
         ax = panel.figure.add_subplot()
         counts = signal.meta.get("counts")
+        lt = self.lifetime[3]
+        roi_index = signal.meta.get("roi_index")
+        if roi_index is not None and len(roi_index) == len(signal):
+            # all ROIs: one segment per ROI, so the time between ROIs stays empty
+            segments = [(int(i), np.flatnonzero(roi_index == i))
+                        for i in dict.fromkeys(np.asarray(roi_index).tolist())]
+        else:
+            segments = [(lt.roi, np.arange(len(signal)))]
         if counts is not None and len(counts) == len(signal):
             ax2 = ax.twinx()
-            ax2.plot(signal.x, counts, color="0.75", linewidth=0.8, zorder=0)
+            counts = np.asarray(counts, dtype=float)
+            for _i, rows in segments:
+                ax2.plot(signal.x[rows], counts[rows], color="0.75", linewidth=0.8, zorder=0)
             ax2.set_ylabel("Counts per bin", color="0.5")
             ax.set_zorder(ax2.get_zorder() + 1)
             ax.patch.set_visible(False)
-        lt = self.lifetime[3]
-        colour = roi_colour(lt.roi) if lt.roi is not None else "tab:purple"
-        ax.plot(signal.x, signal.y, ".", color=colour, markersize=3)
+        for i, rows in segments:
+            colour = roi_colour(i) if i is not None else "tab:purple"
+            ax.plot(signal.x[rows], signal.y[rows], ".", color=colour, markersize=3)
         ax.set_xlabel("Time (s)")
         kind = signal.meta.get("mean_lifetime", "intensity")
         ax.set_ylabel(f"Mean lifetime {model.MEAN_SYMBOLS.get(kind, '')} (ns)")
