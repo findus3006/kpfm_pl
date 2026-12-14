@@ -24,13 +24,18 @@ although the package imports, the installation predates the GUI: run
 
 - **Tabs** (top): one per workflow, described below.
 - **Controls** (left of each tab): a short how-to, then the settings grouped
-  by step. **Hover over any field** for an explanation of what it does.
+  by step. **Hover over any field** for an explanation of what it does. The
+  mouse wheel scrolls the column; it only changes a number or a drop-down
+  **after you click into it** (click on empty space in the column to stop
+  that again), so scrolling past a field cannot change it by accident.
 - **Plots** (right): every plot has
   - the matplotlib toolbar (Home resets the view, the arrows step back and
     forward through views),
   - **mouse wheel** to zoom around the cursor (hold **Shift** for x only,
     **Ctrl** for y only) and **middle-button drag** to pan,
   - **Save figure…** (PNG, SVG or PDF) and **Export data (CSV)…**.
+- **Settings** menu: **Advanced fit settings…** of the *PL lifetime* tab
+  (see below).
 - **Log** (bottom): what the program did, plus warnings (orange) and errors
   (red). If something looks wrong, check here first.
 - **Status bar**: the loaded files, the running computation with a progress
@@ -254,8 +259,9 @@ log shows a warning (see
 [ptu.md](ptu.md#several-detectors-and-the-irf)); with delays corrected in
 hardware, set *Align detectors* to *Off*.
 
-**Advanced fit settings…** (shared by the lifetime fit, the lifetime trace
-and the FLIDs; the line under the button summarises them):
+**Settings → Advanced fit settings…** in the menu bar (shared by the
+lifetime fit, the lifetime trace and the FLIDs; the line *Advanced: …* in the
+*Lifetime fit* group summarises what is set):
 
 - **Initial guesses and bounds** of every lifetime τ (ns) and amplitude A
   (fraction of the histogram peak). Ticked fields are used, unticked ones are
@@ -292,8 +298,13 @@ and the FLIDs; the line under the button summarises them):
 ### Lifetime trace
 
 *Compute lifetime trace* fits every time bin separately and plots the mean
-lifetime against time (grey: counts). It uses the fit window of *Lifetime
-fit*. *Region* restricts it to one ROI (then with the trace's bin time). A
+lifetime against time (grey: counts). *Region* restricts it to one ROI
+(then with the trace's bin time). It has its own **fit window** (*Fit
+start*, *Edge fraction*, *Edge smoothing*, *Start*/*End*, *Before the rise*,
+*Seam bins*; they mean the same as in the lifetime fit), so the lifetime
+fit, the lifetime trace and the FLIDs can each fit a different part of the
+decay. *Copy fit window from "Lifetime fit"* takes over the lifetime fit's
+window. The ROIs and the advanced fit settings are shared. A
 time bin holds too few photons for its own background or IRF shift: with
 *fit background B* or the IRF ticked, the per-bin fits reuse the background
 (and δ, scatter) of the **last lifetime fit**; without such a fit they use
@@ -342,7 +353,9 @@ bin time.
 
 ROIs without photons are skipped (see the log). For the **CSV export** pick
 the ROI and whether to export its map (fitted or mean arrival) or the per-bin
-results.
+results. *Save figure…* under the maps saves all of them as
+`<file>_FLID_overview`; a map saved from its own window is named after its
+ROI (`<file>_FLID_ROI1`).
 
 ### Exports
 

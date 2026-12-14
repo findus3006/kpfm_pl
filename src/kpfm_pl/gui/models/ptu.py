@@ -179,19 +179,30 @@ class FitParams:
 
         ``exclude_seam`` is the backend default and only passed when off.
         """
-        kwargs = {"mode": self.mode, "fraction": self.fraction, "smoothing": self.smoothing,
-                  "start": self.start, "end": self.end}
-        if self.prerise:
-            kwargs.update(prerise=True, prerise_gap=float(self.prerise_gap))
-        if not self.exclude_seam:
-            kwargs["exclude_seam"] = False
-        return kwargs
+        return _window_kwargs(self)
 
     def window_values(self) -> dict[str, Any]:
         """All fit-window settings (for copying them to another form)."""
-        return {"mode": self.mode, "fraction": self.fraction, "smoothing": self.smoothing,
-                "start": self.start, "end": self.end, "prerise": self.prerise,
-                "prerise_gap": self.prerise_gap, "exclude_seam": self.exclude_seam}
+        return _window_values(self)
+
+
+#: Fit-window settings shared by :class:`FitParams` and :class:`LifetimeTraceParams`.
+WINDOW_FIELDS = ("mode", "fraction", "smoothing", "start", "end", "prerise",
+                 "prerise_gap", "exclude_seam")
+
+
+def _window_kwargs(params) -> dict[str, Any]:
+    kwargs = {"mode": params.mode, "fraction": params.fraction,
+              "smoothing": params.smoothing, "start": params.start, "end": params.end}
+    if params.prerise:
+        kwargs.update(prerise=True, prerise_gap=float(params.prerise_gap))
+    if not params.exclude_seam:
+        kwargs["exclude_seam"] = False
+    return kwargs
+
+
+def _window_values(params) -> dict[str, Any]:
+    return {key: getattr(params, key) for key in WINDOW_FIELDS}
 
 
 def _components(value: float | None = None) -> list[float | None]:
@@ -382,16 +393,34 @@ class IRFParams:
 
 @dataclass
 class LifetimeTraceParams:
-    """Arguments of ``PTU.lifetime_trace`` not shared with the fit window.
+    """Arguments of ``PTU.lifetime_trace``, including its own fit window.
 
     ``roi`` (0-based) restricts the trace to one ROI; it then uses the bin
-    time of the time trace instead of ``bintime``.
+    time of the time trace instead of ``bintime``. The fit-window settings
+    (``mode`` ... ``exclude_seam``) mean the same as in :class:`FitParams`,
+    but belong to the lifetime trace only.
     """
 
     bintime: float = 0.5
     n_exp: int = 1
     bins: int = 1
     roi: int | None = None
+    mode: str = "fraction"
+    fraction: float = 0.95
+    smoothing: float = 2.0
+    start: float = 0.0
+    end: float | None = None
+    prerise: bool = False
+    prerise_gap: float = 2.0
+    exclude_seam: bool = True
+
+    def window_kwargs(self) -> dict[str, Any]:
+        """Fit-window arguments, as :meth:`FitParams.window_kwargs`."""
+        return _window_kwargs(self)
+
+    def window_values(self) -> dict[str, Any]:
+        """All fit-window settings (for copying them to another form)."""
+        return _window_values(self)
 
 
 @dataclass
@@ -946,7 +975,7 @@ def compute_roi_fits(handle: LoadedFile, params: TraceParams, fit: FitParams,
     return results, skipped
 
 
-def compute_lifetime_trace(handle: LoadedFile, params: TraceParams, fit: FitParams,
+def compute_lifetime_trace(handle: LoadedFile, params: TraceParams,
                            lt: LifetimeTraceParams,
                            progress: Callable[[int, int], Any] | None = None, *,
                            rois: Sequence[dict[str, float]] = (),
@@ -954,13 +983,14 @@ def compute_lifetime_trace(handle: LoadedFile, params: TraceParams, fit: FitPara
                            irf_kwargs: dict[str, Any] | None = None) -> Signal:
     """Mean fitted lifetime per time bin within the trace's (or an ROI's) window.
 
+    The fit window is the lifetime trace's own (``lt.window_kwargs()``).
     ``irf_kwargs`` are extra per-bin arguments from the last lifetime fit:
     :func:`irf_trace_kwargs` switches the per-bin fits to IRF reconvolution,
     :func:`background_trace_kwargs` sets the background of the tail fits.
     """
     options = options or FitOptions()
     options.validate()
-    kwargs = {**fit.window_kwargs(), **options.fit_kwargs(lt.n_exp, per_bin=True),
+    kwargs = {**lt.window_kwargs(), **options.fit_kwargs(lt.n_exp, per_bin=True),
               **(irf_kwargs or {})}
     # MLE fallbacks are logged by the tab from meta["mle_fallback"].
     with handle.lock, warnings.catch_warnings():
@@ -1504,7 +1534,7 @@ def fits_payload(results: Sequence[FitResult]) -> ExportPayload:
 
 
 def lifetime_trace_payload(signal: Signal, source: str, params: TraceParams,
-                           fit: FitParams, lt: LifetimeTraceParams,
+                           lt: LifetimeTraceParams,
                            options: FitOptions | None = None,
                            rois: Sequence[dict[str, float]] = ()) -> ExportPayload:
     taus = np.asarray(signal.meta.get("taus", np.empty((len(signal), 0))))
@@ -1523,7 +1553,7 @@ def lifetime_trace_payload(signal: Signal, source: str, params: TraceParams,
         if amps_fit is not None and np.shape(amps_fit) == amps.shape:
             columns.append(Signal(signal.x, np.asarray(amps_fit)[:, i],
                                   label=f"A{i + 1}_fit", units={"x": "s", "y": ""}))
-    parameters = _params(("time_trace", params), ("fit_window", fit), ("lifetime_trace", lt),
+    parameters = _params(("time_trace", params), ("lifetime_trace", lt),
                          ("fit_options", options or FitOptions()))
     if signal.meta.get("reconvolution"):
         parameters["irf"] = {"shift_ns": signal.meta.get("irf_shift_ns")}

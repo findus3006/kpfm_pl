@@ -43,6 +43,7 @@ __all__ = [
     "remap_flids",
     "count_check_text",
     "flid_payload",
+    "overview_figure_info",
     "bin_fits_payload",
 ]
 
@@ -456,6 +457,28 @@ def flid_payload(result: FlidResult, entry: FlidEntry,
     suffix = "_mean_arrival" if method == "mean_arrival" else ""
     return ExportPayload(meta, image=entry.images[method],
                          default_name=f"{_stem(result)}_FLID_ROI{entry.index + 1}{suffix}")
+
+
+def overview_figure_info(result: FlidResult) -> tuple[str, dict[str, Any]]:
+    """File stem and metadata for saving the figure with all FLID maps.
+
+    The stem ends in ``_FLID_overview`` so it does not clash with the map of a
+    single ROI (``..._FLID_ROI1``) saved from its own window.
+    """
+    meta = build_metadata(
+        "FLID maps (overview)", sources=[result.source],
+        parameters={"time_trace": asdict(result.trace.params),
+                    "flid": asdict(result.params),
+                    "fit_options": asdict(result.options),
+                    "irf": result.extra.get("irf"),
+                    "background": result.extra.get("background")},
+        results={"regions": [result.entry_name(entry) for entry in result.entries],
+                 "rois": [entry.roi for entry in result.entries],
+                 "roi_is_fallback": result.fallback,
+                 "methods": result.params.methods(),
+                 "skipped_rois": [index + 1 for index, _roi, _msg in result.skipped]},
+    )
+    return f"{_stem(result)}_FLID_overview", meta
 
 
 def bin_fits_payload(result: FlidResult, entry: FlidEntry) -> ExportPayload:

@@ -62,12 +62,12 @@ def test_fit_rejects_empty_state(handle):
 
 def test_lifetime_trace_reports_progress_and_exports(handle, tmp_path):
     params = model.TraceParams(bintime=0.5, tstart=0.0, tend=60.0)
-    fit, lt = model.FitParams(), model.LifetimeTraceParams(bintime=5.0, n_exp=1)
+    lt = model.LifetimeTraceParams(bintime=5.0, n_exp=1)
     calls = []
-    signal = model.compute_lifetime_trace(handle, params, fit, lt,
+    signal = model.compute_lifetime_trace(handle, params, lt,
                                           progress=lambda d, t: calls.append((d, t)))
     assert calls and calls[-1][0] == calls[-1][1]
-    payload = model.lifetime_trace_payload(signal, str(PULSE), params, fit, lt)
+    payload = model.lifetime_trace_payload(signal, str(PULSE), params, lt)
     header = write_payload_csv(tmp_path / "lt.csv", payload).read_text().splitlines()
     assert header[0] == "# analysis: PTU lifetime trace"
     columns = next(line for line in header if not line.startswith("#"))
@@ -215,13 +215,13 @@ def test_each_roi_is_fitted_and_empty_ones_are_skipped(handle, tmp_path):
 def test_roi_lifetime_trace_uses_trace_bin_time(handle):
     lt = model.LifetimeTraceParams(bintime=50.0, roi=0)
     signal = model.compute_lifetime_trace(handle, model.TraceParams(bintime=2.0),
-                                          model.FitParams(), lt, rois=[ROI_A])
+                                          lt, rois=[ROI_A])
     assert signal.meta["bintime"] == 2.0 and signal.label.endswith("ROI 1")
     finite = signal.x[np.isfinite(signal.y)]
     assert finite.size and finite[0] >= ROI_A["x_min"] - 2.0 and finite[-1] < ROI_A["x_max"]
     with pytest.raises(ValueError, match="ROI 2"):
         model.compute_lifetime_trace(handle, model.TraceParams(bintime=2.0),
-                                     model.FitParams(), model.LifetimeTraceParams(roi=1),
+                                     model.LifetimeTraceParams(roi=1),
                                      rois=[ROI_A])
 
 
@@ -340,7 +340,6 @@ def test_fit_options_constrain_sum_applies_to_normalised_fit(handle):
     options = model.FitOptions()
     options.constrain_sum_A = True
     signal = model.compute_lifetime_trace(handle, model.TraceParams(bintime=1.0),
-                                          model.FitParams(),
                                           model.LifetimeTraceParams(bintime=60.0, n_exp=2),
                                           options=options)
     sums = np.nansum(signal.meta["amplitudes_fit"], axis=1)
@@ -456,7 +455,6 @@ def test_fit_summary_fractions_mean_and_decay_switch(handle):
 def test_lifetime_trace_uses_the_chosen_mean(handle):
     options = model.FitOptions(mean_lifetime="amplitude")
     signal = model.compute_lifetime_trace(handle, model.TraceParams(bintime=1.0),
-                                          model.FitParams(),
                                           model.LifetimeTraceParams(bintime=60.0, n_exp=2),
                                           options=options)
     assert signal.meta["mean_lifetime"] == "amplitude"
@@ -514,7 +512,7 @@ def test_irf_trace_kwargs_come_from_the_last_irf_fit(handle, irf_handle):
     kwargs, reason = model.irf_trace_kwargs(irf_fit, source, irf_handle)
     assert reason is None and kwargs["irf_shift"] == irf_fit.fit["shift_ns"]
     assert kwargs["background_rate"] >= 0 and kwargs["scatter_fraction"] == 0.0
-    signal = model.compute_lifetime_trace(handle, params, model.FitParams(),
+    signal = model.compute_lifetime_trace(handle, params,
                                           model.LifetimeTraceParams(bintime=60.0, n_exp=1),
                                           irf_kwargs=kwargs)
     assert signal.meta["reconvolution"] and signal.meta["irf_shift_ns"] == kwargs["irf_shift"]
@@ -554,6 +552,28 @@ def test_fit_window_kwargs_only_carry_prerise_when_switched_on():
     values = model.FitParams(mode="manual", start=1.5, prerise=True).window_values()
     assert values["prerise"] is True and values["prerise_gap"] == 2.0
     assert values["mode"] == "manual" and values["start"] == 1.5
+
+
+def test_lifetime_trace_has_its_own_fit_window(handle):
+    lt = model.LifetimeTraceParams()
+    assert lt.window_kwargs() == model.FitParams().window_kwargs()
+    assert lt.window_values() == model.FitParams().window_values()
+    own = model.LifetimeTraceParams(mode="manual", start=1.0, end=20.0, prerise=True,
+                                    prerise_gap=3.0, exclude_seam=False)
+    kwargs = own.window_kwargs()
+    assert kwargs["mode"] == "manual" and kwargs["start"] == 1.0 and kwargs["end"] == 20.0
+    assert kwargs["prerise_gap"] == 3.0 and kwargs["exclude_seam"] is False
+    # the lifetime trace's window reaches the per-bin fits, not the lifetime fit's
+    params = model.TraceParams(bintime=1.0)
+    default = model.compute_lifetime_trace(
+        handle, params, model.LifetimeTraceParams(bintime=60.0))
+    assert default.meta["exclude_seam"] and not default.meta["prerise"]
+    signal = model.compute_lifetime_trace(
+        handle, params, model.LifetimeTraceParams(bintime=60.0, mode="manual", start=1.0,
+                                                  end=20.0, prerise=True,
+                                                  exclude_seam=False))
+    assert not signal.meta["exclude_seam"] and signal.meta["prerise"]
+    assert not np.allclose(signal.y, default.y, equal_nan=True)
 
 
 def test_tail_fit_with_fitted_background_and_prerise(handle):
@@ -607,15 +627,14 @@ def test_background_trace_kwargs_come_from_the_last_tail_fit(handle, irf_handle)
     assert reason is None and set(kwargs) == {"background_rate"}
     assert kwargs["background_rate"] == pytest.approx(free.fit["background"] / duration)
 
-    fit = model.FitParams(prerise=True)
-    lt = model.LifetimeTraceParams(bintime=60.0, n_exp=1)
-    signal = model.compute_lifetime_trace(handle, params, fit, lt, irf_kwargs=kwargs)
+    lt = model.LifetimeTraceParams(bintime=60.0, n_exp=1, prerise=True)
+    signal = model.compute_lifetime_trace(handle, params, lt, irf_kwargs=kwargs)
     assert signal.meta["prerise"] and not signal.meta["reconvolution"]
     assert signal.meta["background_rate"] == kwargs["background_rate"]
-    payload = model.lifetime_trace_payload(signal, source, params, fit, lt)
+    payload = model.lifetime_trace_payload(signal, source, params, lt)
     parameters = payload.metadata["parameters"]
     assert parameters["background_rate_per_s_and_bin"] == kwargs["background_rate"]
-    assert parameters["fit_window"]["prerise"] is True
+    assert parameters["lifetime_trace"]["prerise"] is True
 
 
 def test_period_fraction_is_a_warning_threshold():

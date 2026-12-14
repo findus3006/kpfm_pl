@@ -30,6 +30,7 @@ from .tabs.g2_tab import G2Tab
 from .tabs.jpk_shift_tab import JPKShiftTab
 from .tabs.jpk_tab import JPKTab
 from .tabs.ptu_tab import PTUTab
+from .wheel import install_wheel_guard
 from .workers import JobRunner
 
 __all__ = ["MainWindow", "run"]
@@ -57,6 +58,10 @@ on their laser triggers.</li>
 <p><b>Plots:</b> mouse wheel zooms (Shift: x only, Ctrl: y only), middle-drag
 pans, the Home button resets the view. <i>Save figure</i> writes PNG/SVG/PDF,
 <i>Export data</i> writes CSV. Both include the analysis parameters.</p>
+<p><b>Controls:</b> the mouse wheel scrolls the control column; it only changes
+a field after you click into it.</p>
+<p><b>Settings</b> menu: the advanced fit settings (guesses, bounds,
+weighting) of the PL lifetime tab.</p>
 <p>Long computations run in the background; the status bar shows their progress
 and the <i>Cancel</i> button stops them. Messages and warnings appear in the
 log at the bottom.</p>"""
@@ -69,6 +74,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"kpfm_pl {__version__}")
         self.resize(1400, 900)
+        # Before the tabs are built: the wheel only changes a field after a click.
+        install_wheel_guard(QApplication.instance())
 
         self.log_bus = LogBus(self)
         self.runner = JobRunner(self)
@@ -138,6 +145,16 @@ class MainWindow(QMainWindow):
         quit_action.setShortcut(QKeySequence.StandardKey.Quit)
         quit_action.triggered.connect(self.close)
         file_menu.addAction(quit_action)
+
+        # Settings of the tabs (e.g. the advanced fit settings of the PL lifetime tab).
+        self.settings_menu = self.menuBar().addMenu("&Settings")
+        for tab in self.tab_widgets:
+            for text, slot, tip in tab.settings_actions():
+                action = QAction(text, self)
+                action.setToolTip(tip)
+                action.setStatusTip(tip)
+                action.triggered.connect(lambda _=False, s=slot: s())
+                self.settings_menu.addAction(action)
 
         help_menu = self.menuBar().addMenu("&Help")
         guide = QAction("Quick &guide", self)

@@ -46,6 +46,7 @@ src/kpfm_pl/
         fit_options.py  Advanced fit settings dialog (guesses, bounds, weighting)
         export.py       CSV / figure export with metadata (Qt-free)
         logcapture.py   print()/warnings -> log panel
+        wheel.py        WheelGuard: the wheel only changes a focused field
         models/         Qt-free workflow logic, one module per tab
         tabs/           one widget per workflow (ptu = PL lifetime incl. ROIs/FLID,
                         g2 = antibunching of two T2 detectors,
@@ -207,6 +208,7 @@ docs/               per-module manuals (ptu, zurich, jpk, match, database, plott
 - Read Changes.md to see what needs doing and update it afterwards.
 - Update the version when changes are made. Increment version number in a reasonable manner.
 - You can commit and push to main straigh away. 
+- Dont access any files outside the project folder withpout asking for approval first.
 
 ## Scope & safety
 - Do not create scratch files, notebooks or scripts in the repo root. Keep the

@@ -135,3 +135,79 @@ def test_ptu_tab_lifetime_trace_can_be_cancelled(window, qtbot):
     _wait_idle(qtbot, window.runner)
     assert cancelled and tab.lifetime is None
     assert tab.lt_button.isEnabled()
+
+
+# ------------------------------------------------------- Settings menu, wheel
+def test_settings_menu_opens_the_advanced_fit_settings(window, monkeypatch):
+    from kpfm_pl.gui.tabs import ptu_tab
+
+    tab = window.tab_widgets[0]
+    actions = window.settings_menu.actions()
+    assert [a.text() for a in actions] == ["&Advanced fit settings…"]
+    assert not hasattr(tab, "options_button")          # moved out of the tab
+    assert tab.options_label.text() == "Advanced: defaults"
+
+    class Dialog:
+        def __init__(self, options, parent=None):
+            self.chosen = options
+
+        def exec(self):
+            return True
+
+        def options(self):
+            from kpfm_pl.gui.models.ptu import FitOptions
+            return FitOptions(mean_lifetime="amplitude")
+
+    monkeypatch.setattr(ptu_tab, "FitOptionsDialog", Dialog)
+    actions[0].trigger()
+    assert tab.fit_options.mean_lifetime == "amplitude"
+    assert "amplitude-weighted" in tab.options_label.text()
+
+
+def test_lifetime_trace_window_is_copied_from_the_lifetime_fit(window):
+    tab = window.tab_widgets[0]
+    tab.fit_form.set_values({"mode": "manual", "start": 1.5, "end": 30.0, "prerise": True,
+                             "exclude_seam": False})
+    assert tab.lt_params().mode == "fraction"          # independent by default
+    tab.copy_lt_window()
+    lt = tab.lt_params()
+    assert (lt.mode, lt.start, lt.end, lt.prerise, lt.exclude_seam) == (
+        "manual", 1.5, 30.0, True, False)
+    assert tab.lt_form.is_row_visible("start") if hasattr(tab.lt_form, "is_row_visible") \
+        else True
+
+
+def _wheel(widget, steps=1):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
+
+    centre = QPointF(widget.rect().center())
+    event = QWheelEvent(centre, QPointF(widget.mapToGlobal(centre.toPoint())), QPoint(),
+                        QPoint(0, 120 * steps), Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(widget, event)
+
+
+def test_wheel_only_changes_a_field_after_a_click(window, qtbot):
+    from PySide6.QtCore import Qt
+    window.show()
+    qtbot.waitExposed(window)
+    tab = window.tab_widgets[0]
+    tab.groups["Lifetime trace"].set_expanded(True)
+    spin, combo = tab.lt_form.fields["bintime"], tab.lt_form.fields["mode"]
+    assert spin.focusPolicy() == Qt.FocusPolicy.StrongFocus      # wheel gives no focus
+    assert combo.focusPolicy() == Qt.FocusPolicy.StrongFocus
+    spin.clearFocus()
+    before = spin.value()
+    _wheel(spin)
+    assert spin.value() == before                   # scrolling past: unchanged
+    index = combo.currentIndex()
+    _wheel(combo, -1)
+    assert combo.currentIndex() == index
+
+    window.activateWindow()
+    spin.setFocus(Qt.FocusReason.MouseFocusReason)
+    qtbot.waitUntil(spin.hasFocus, timeout=2000)
+    _wheel(spin)
+    assert spin.value() != before                   # after a click it does

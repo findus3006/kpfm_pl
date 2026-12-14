@@ -196,9 +196,19 @@ def test_flids_computed_plotted_and_exported(window, qtbot, tmp_path, monkeypatc
     assert '"roi_number": 2' in target.read_text(encoding="utf-8")
 
     png = tmp_path / "flid.png"
-    monkeypatch.setattr(window.ctx, "save_file_dialog", lambda *a, **k: str(png))
+    names = []
+
+    def save(title, name, filters):
+        names.append(name)
+        return str(png)
+
+    monkeypatch.setattr(window.ctx, "save_file_dialog", save)
     tab.flid_plot.save_figure_dialog()
     assert png.stat().st_size > 0
+    # the figure of all maps is the overview, not named after the selected ROI
+    assert names[0].endswith("_FLID_overview.png")
+    name, meta = tab.flid_plot.figure_info()
+    assert meta["results"]["regions"] == ["ROI 1", "ROI 2"]
     assert np.isfinite(tab.flid_result.intensity_range).all()
 
 

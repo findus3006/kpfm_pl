@@ -478,6 +478,10 @@ def test_fitted_background_and_prerise_without_irf(window, qtbot, tab):
     tab.irf_form.set_value("fit_background", True)
     assert "reuse the background" in tab.irf_note.text()
     tab.lt_form.set_values({"bintime": 60.0, "n_exp": 1})
+    # the lifetime trace has its own window: 'before the rise' only after copying it
+    assert not tab.lt_params().prerise
+    tab.copy_lt_window()
+    assert tab.lt_params().prerise and tab.lt_form.fields["prerise_gap"].isVisibleTo(tab.lt_form)
     tab.run_lifetime_trace()
     _wait(window, qtbot, lambda: tab.lifetime is not None, timeout=120000)
     assert tab.lifetime[0].meta["background_rate"] is None and tab.lifetime[0].meta["prerise"]

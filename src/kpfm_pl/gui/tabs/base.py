@@ -79,6 +79,9 @@ class BaseTab(QWidget):
         self.groups: dict[str, QWidget] = {}
 
         controls = QWidget()
+        # Clicking empty space in the column takes the focus from a field, so the
+        # mouse wheel scrolls again instead of changing it (see gui/wheel.py).
+        controls.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.controls_layout = QVBoxLayout(controls)
         self.controls_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         scroll = QScrollArea()
@@ -167,5 +170,9 @@ class BaseTab(QWidget):
                                       on_finally=_restore, cancellable=cancellable)
 
     # ---------------------------------------------------------------- hooks
+    def settings_actions(self) -> list[tuple[str, Callable[[], Any], str]]:
+        """Entries ``(text, slot, tooltip)`` for the main window's Settings menu."""
+        return []
+
     def on_file_changed(self, kind: str, handle) -> None:
         """Called when a file of ``kind`` was loaded; override in subclasses."""

@@ -10,6 +10,7 @@ uses ROIs runs with the trace's bin time.
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -74,12 +75,12 @@ _SUMMARY_LABELS = {
 }
 _TAU_INT_TOOLTIP = ("Intensity-weighted mean lifetime Σ Aᵢτᵢ² / Σ Aᵢτᵢ (equal to τ1 for one "
                     "exponential): the mean photon arrival time, as used by the lifetime "
-                    "trace and the FLID maps. Switch to τ_amp in Advanced fit settings.\n"
+                    "trace and the FLID maps. Switch to τ_amp in Settings → Advanced fit settings.\n"
                     "± standard error propagated from the fit covariance.")
 _TAU_AMP_TOOLTIP = ("Amplitude-weighted mean lifetime Σ Aᵢτᵢ / Σ Aᵢ (equal to τ1 for one "
                     "exponential): weighted by the share of emitters, e.g. for quenching "
                     "or FRET. Also used by the lifetime trace and the FLID maps. Switch "
-                    "to τ_int in Advanced fit settings.\n"
+                    "to τ_int in Settings → Advanced fit settings.\n"
                     "± standard error propagated from the fit covariance.")
 _A_PCT_TOOLTIP = ("Amplitude fraction Aᵢ / Σ Aⱼ in %: share of the emitters in this "
                   "component at the excitation time. ± propagated standard error.")
@@ -243,6 +244,9 @@ class PTUTab(BaseTab):
         self.hist_plot.set_export_provider(self._histogram_payload)
         self.lt_plot.set_export_provider(self._lifetime_payload)
         self.flid_plot.set_export_provider(self._flid_payload)
+        # Save figure names the panel of all maps "..._FLID_overview", not after
+        # the ROI selected for the CSV export.
+        self.flid_plot.set_figure_provider(self._flid_figure_info)
         self.flid_plot.canvas.mpl_connect("button_press_event", self._flid_clicked)
         for panel in (self.trace_plot, self.hist_plot, self.lt_plot, self.flid_plot):
             panel.show_message("Open a .ptu file to start.")
@@ -573,8 +577,8 @@ class PTUTab(BaseTab):
         f.add_int("n_exp", "Exponentials", 2, minimum=1, maximum=model.MAX_COMPONENTS,
                   tooltip="Number of exponential decay components.")
         f.add_choice("mode", "Fit start", model.FIT_MODES, "fraction",
-                     tooltip="How the start of the fit window is chosen. Also used by "
-                             "the lifetime trace (the FLID has its own fit window).\n"
+                     tooltip="How the start of the fit window is chosen (the lifetime "
+                             "trace and the FLID have their own fit windows).\n"
                              "Manual: drag on the histogram plot or enter start/end.")
         f.add_float("fraction", "Edge fraction", 0.95, maximum=1.0, step=0.05, decimals=2,
                     tooltip="Fit starts after the maximum, where the decay has fallen "
@@ -588,24 +592,23 @@ class PTUTab(BaseTab):
                              suffix=" ns", auto_text="end of histogram",
                              tooltip="Fit window end, relative to the histogram maximum.")
         f.add_bool("prerise", "Before the rise", False, text="also fit these bins",
-                   tooltip=_PRERISE_TOOLTIP + "\nAlso used by the lifetime trace (the FLID "
-                                              "has its own setting). Not used with the "
-                                              "IRF, which fits the whole period anyway.")
+                   tooltip=_PRERISE_TOOLTIP + "\nNot used with the IRF, which fits the "
+                                              "whole period anyway.")
         f.add_float("prerise_gap", "Gap before maximum", 2.0, maximum=1000, step=0.5,
                     decimals=2, suffix=" ns", tooltip=_PRERISE_GAP_TOOLTIP)
         f.add_bool("exclude_seam", "Seam bins", True, text="leave out (auto-detected)",
-                   tooltip=_SEAM_TOOLTIP + "\nAlso used by the lifetime trace (the FLID "
-                                           "has its own setting).")
+                   tooltip=_SEAM_TOOLTIP)
         layout.addWidget(f)
         f.changed.connect(self._update_fit_fields)
         self._update_fit_fields()
         self._build_irf_controls(layout)
-        self.options_button = self.add_button(
-            layout, "Advanced fit settings…", self.edit_fit_options,
-            tooltip="Initial guesses and bounds of lifetimes and amplitudes, Poisson "
-                    "weighting and robust losses. Shared by the lifetime fit, the "
-                    "lifetime trace and the FLID fits.")
+        # The advanced fit settings are edited via Settings -> Advanced fit
+        # settings in the main window; this line shows what is active.
         self.options_label = self._small("")
+        self.options_label.setToolTip(
+            "Initial guesses and bounds of lifetimes and amplitudes, weighting and robust "
+            "losses, shared by the lifetime fit, the lifetime trace and the FLID fits. "
+            "Change them via Settings → Advanced fit settings.")
         layout.addWidget(self.options_label)
         self._show_options()
         self.fit_button = self.add_button(layout, "Fit lifetime", self.run_fit, primary=True)
@@ -644,11 +647,38 @@ class PTUTab(BaseTab):
         f.add_int("bins", "Lifetime binning", 1, minimum=1, maximum=64,
                   tooltip="Merge this many lifetime channels before fitting "
                           "(helps with few photons per bin).")
+        f.add_heading("Fit window", tooltip="Which part of every decay (ns after the "
+                                            "histogram maximum) is fitted, independent of "
+                                            "'Lifetime fit' and the FLID.")
+        f.add_choice("mode", "Fit start", model.FIT_MODES, "fraction",
+                     tooltip="How the start of the lifetime trace's fit window is chosen, "
+                             "on the summed histogram of the fitted time bins.")
+        f.add_float("fraction", "Edge fraction", 0.95, maximum=1.0, step=0.05, decimals=2,
+                    tooltip="Window starts after the maximum, where the decay has fallen "
+                            "to this fraction of the maximum.")
+        f.add_float("smoothing", "Edge smoothing", 2.0, maximum=50, step=0.5, decimals=1,
+                    tooltip="Smoothing applied to the histogram before locating the start.")
+        f.add_float("start", "Start", 0.0, minimum=-1000, maximum=1000, step=0.5,
+                    decimals=2, suffix=" ns", tooltip="Window start, relative to the "
+                                                      "histogram maximum.")
+        f.add_optional_float("end", "End", None, maximum=1000, step=1, decimals=2,
+                             suffix=" ns", auto_text="end of histogram",
+                             tooltip="Window end, relative to the histogram maximum.")
+        f.add_bool("prerise", "Before the rise", False, text="also fit these bins",
+                   tooltip=_PRERISE_TOOLTIP + "\nNot used with the IRF.")
+        f.add_float("prerise_gap", "Gap before maximum", 2.0, maximum=1000, step=0.5,
+                    decimals=2, suffix=" ns", tooltip=_PRERISE_GAP_TOOLTIP)
+        f.add_bool("exclude_seam", "Seam bins", True, text="leave out (auto-detected)",
+                   tooltip=_SEAM_TOOLTIP)
         f.changed.connect(self._update_lt_fields)
         layout.addWidget(f)
         self.lt_note = self._small("")
         layout.addWidget(self.lt_note)
         self._update_lt_fields()
+        self.add_button(layout, "Copy fit window from 'Lifetime fit'", self.copy_lt_window,
+                        tooltip="Use the fit start, edge fraction, smoothing, start/end, the "
+                                "'before the rise' and the seam setting of the 'Lifetime "
+                                "fit' group for the lifetime trace.")
         self.lt_button = self.add_button(layout, "Compute lifetime trace",
                                          self.run_lifetime_trace)
 
@@ -667,14 +697,14 @@ class PTUTab(BaseTab):
         f.add_choice("method", "Lifetime from", flid_model.METHODS, "fit",
                      tooltip="Fit: fit every time bin with exponentials (their mean "
                              "lifetime, intensity- or amplitude-weighted as chosen in "
-                             "Advanced fit settings).\nMean arrival time: average delay "
+                             "Settings → Advanced fit settings).\nMean arrival time: average delay "
                              "of the photons in the fit window, no fitting (fast sanity "
                              "check; comparable to the fit's intensity-weighted mean).\n"
                              "Both: the two maps side by side on identical bins.")
         f.add_int("n_exp", "Exponentials", 1, minimum=1, maximum=model.MAX_COMPONENTS,
                   tooltip="Exponential components fitted per time bin. With more than "
                           "one, the map uses their mean lifetime (τ_int or τ_amp, see "
-                          "Advanced fit settings).")
+                          "Settings → Advanced fit settings).")
         f.add_int("bins", "Lifetime binning", 1, minimum=1, maximum=64,
                   tooltip="Merge this many lifetime channels before fitting "
                           "(helps with few photons per bin).")
@@ -753,9 +783,9 @@ class PTUTab(BaseTab):
         f.changed.connect(self._flid_form_changed)
         layout.addWidget(f)
         self.add_button(layout, "Copy fit window from 'Lifetime fit'", self.copy_fit_window,
-                        tooltip="Use the fit start, edge fraction, smoothing, start/end and "
-                                "the 'before the rise' setting of the 'Lifetime fit' group "
-                                "for the FLIDs.")
+                        tooltip="Use the fit start, edge fraction, smoothing, start/end, the "
+                                "'before the rise' and the seam setting of the 'Lifetime "
+                                "fit' group for the FLIDs.")
         self.flid_button = self.add_button(
             layout, "Compute FLIDs", self.run_flids, primary=True,
             tooltip="Compute the lifetime of every time bin of every ROI and build the "
@@ -950,20 +980,27 @@ class PTUTab(BaseTab):
         self._install_span()
 
     def _update_lt_fields(self) -> None:
-        roi = self.lt_form.value("region") != "all"
-        self.lt_form.set_row_visible("bintime", not roi)
+        f = self.lt_form
+        roi = f.value("region") != "all"
+        f.set_row_visible("bintime", not roi)
+        mode = f.value("mode")
+        f.set_row_visible("fraction", mode == "fraction")
+        f.set_row_visible("smoothing", mode in ("fraction", "inflection"))
+        f.set_row_visible("start", mode == "manual")
+        f.set_row_visible("end", mode == "manual")
+        f.set_row_visible("prerise_gap", bool(f.value("prerise")))
         bintime = self._trace_bintime()
         self.lt_note.setText(
-            "Region applies to the lifetime trace only. "
+            "Region and fit window apply to the lifetime trace only. "
             + (f"ROI: uses the time-trace bin time ({bintime:g} s). " if roi else "")
-            + "Uses the fit window of 'Lifetime fit', the advanced fit settings and the "
-              "time window of the displayed trace.")
+            + "Uses the advanced fit settings (Settings menu) and the time window of the "
+              "displayed trace.")
 
     def _update_flid_note(self) -> None:
         self.flid_note.setText(
             f"Uses the time-trace bin time ({self._trace_bintime():g} s) unless the "
             "automatic bin time raises it, the fit window below and the advanced fit "
-            "settings (guesses, bounds, weighting). 'Region' selects the time bins, the "
+            "settings (Settings menu: guesses, bounds, weighting). 'Region' selects the time bins, the "
             "fit window the part of each decay. FLIDs usually need ≥ 100 photons per bin.")
 
     def _update_flid_fields(self) -> None:
@@ -997,6 +1034,9 @@ class PTUTab(BaseTab):
 
     def copy_fit_window(self) -> None:
         self.flid_form.set_values(self.fit_params().window_values())
+
+    def copy_lt_window(self) -> None:
+        self.lt_form.set_values(self.fit_params().window_values())
 
     def _trace_bintime(self) -> float:
         return self.trace.params.bintime if self.trace else self.trace_form.value("bintime")
@@ -1064,6 +1104,12 @@ class PTUTab(BaseTab):
         note = self.fit_options.fallback_note(per_bin)
         if note:
             self.ctx.log.warning(note)
+
+    def settings_actions(self) -> list[tuple[str, Callable[[], None], str]]:
+        return [("&Advanced fit settings…", self.edit_fit_options,
+                 "Initial guesses and bounds of lifetimes and amplitudes, weighting and "
+                 "robust losses of the PL lifetime tab (lifetime fit, lifetime trace and "
+                 "FLIDs).")]
 
     def edit_fit_options(self) -> None:
         dialog = FitOptionsDialog(self.fit_options, self)
@@ -1418,16 +1464,16 @@ class PTUTab(BaseTab):
         params = self.analysis_params()
         if handle is None or params is None:
             return
-        fit, lt = self.fit_params(), self.lt_params()
+        lt = self.lt_params()
         rois, options = list(self.rois), self.fit_options
         irf_kwargs = self._irf_for_bins(handle)
         self._log_weighting_fallback(per_bin=True)
 
         def job(progress):
-            signal = model.compute_lifetime_trace(handle, params, fit, lt, progress,
+            signal = model.compute_lifetime_trace(handle, params, lt, progress,
                                                   rois=rois, options=options,
                                                   irf_kwargs=irf_kwargs)
-            return signal, str(handle.path), params, fit, lt, options, rois
+            return signal, str(handle.path), params, lt, options, rois
 
         self.run_job(f"Lifetime trace of {handle.name}", job, self._lifetime_done,
                      disable=[self.lt_button], cancellable=True)
@@ -1532,6 +1578,11 @@ class PTUTab(BaseTab):
         if content == "bins":
             return flid_model.bin_fits_payload(self.flid_result, entry)
         return flid_model.flid_payload(self.flid_result, entry, content[4:] or None)
+
+    def _flid_figure_info(self):
+        if self.flid_result is None or not self.flid_result.entries:
+            return None
+        return flid_model.overview_figure_info(self.flid_result)
 
     def pop_out_selected(self) -> None:
         """Open every map of the ROI selected under 'ROI' in its own window."""
@@ -1751,7 +1802,7 @@ class PTUTab(BaseTab):
             ax2.set_ylabel("Counts per bin", color="0.5")
             ax.set_zorder(ax2.get_zorder() + 1)
             ax.patch.set_visible(False)
-        lt = self.lifetime[4]
+        lt = self.lifetime[3]
         colour = roi_colour(lt.roi) if lt.roi is not None else "tab:purple"
         ax.plot(signal.x, signal.y, ".", color=colour, markersize=3)
         ax.set_xlabel("Time (s)")
