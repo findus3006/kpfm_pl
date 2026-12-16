@@ -56,8 +56,8 @@ If `kpfm-pl-gui` is not found, re-run `pip install -e .[gui]`: the launcher
 is created at install time, so an install from before the GUI existed lacks
 it.
 
-Each tab is one workflow: **PL lifetime (PTU)** (time trace, ROIs, lifetime
-fits, lifetime trace and FLIDs), **Antibunching (g2)** (correlation of two
+Each tab is one workflow: **PL lifetime (PTU)** (time trace, ROIs, intensity
+histograms, lifetime fits, lifetime trace and FLIDs), **Antibunching (g2)** (correlation of two
 detectors of a T2 or T3 file, g2(0)), **Correlate** (KPFM ↔ PL), **AFM (JPK)**,
 **AFM shift** (drift between up to four scans, manual and by
 cross-correlation) and **Database**. Parameters sit on the left, with

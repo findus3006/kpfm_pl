@@ -48,7 +48,8 @@ src/kpfm_pl/
         logcapture.py   print()/warnings -> log panel
         wheel.py        WheelGuard: the wheel only changes a focused field
         models/         Qt-free workflow logic, one module per tab
-        tabs/           one widget per workflow (ptu = PL lifetime incl. ROIs/FLID,
+        tabs/           one widget per workflow (ptu = PL lifetime incl. ROIs/FLID/
+                        intensity histogram,
                         g2 = antibunching of two T2 detectors,
                         correlate, jpk, jpk_shift = drift between up to 4 scans,
                         database); rois.py = RoiEditor

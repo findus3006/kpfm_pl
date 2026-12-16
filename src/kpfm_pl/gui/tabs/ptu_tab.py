@@ -10,6 +10,7 @@ uses ROIs runs with the trace's bin time.
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Callable
 from pathlib import Path
 
@@ -37,6 +38,7 @@ from ..forms import ParamForm
 from ..models import flid as flid_model
 from ..models import files as files_model
 from ..models import g2 as g2_model
+from ..models import intensity as intensity_model
 from ..models import ptu as model
 from .base import BaseTab
 from .flid_window import FlidWindow
@@ -221,6 +223,9 @@ class PTUTab(BaseTab):
         self._previous_fits: list[model.FitResult] = []
         self.lifetime: tuple | None = None  # (signal, payload arguments...) of the last trace
         self.flid_result: flid_model.FlidResult | None = None
+        self.intensity: intensity_model.IntensityResult | None = None
+        # The intensity histogram is redrawn lazily, when its plot tab is shown.
+        self._intensity_dirty = False
         self._popouts: list[FlidWindow] = []   # open pop-out map windows
         self._flid_axes: dict = {}             # FLID map axes -> (entry, method)
         self.fit_options = model.FitOptions()
@@ -238,13 +243,15 @@ class PTUTab(BaseTab):
             "time window by time or by laser trigger.\n"
             "2. Optionally draw regions (ROIs) on the trace: left-drag draws a box, "
             "drag inside moves it, drag a handle resizes it, Delete removes the "
-            "selected box.\n"
+            "selected box. The 'Intensity histogram' tab shows how often each count "
+            "level occurs, for the window and every ROI.\n"
             "3. Fit the lifetime of the whole trace, an on/off state or the ROIs.\n"
             "4. Optionally fit every time bin (lifetime trace) or build FLID maps.\n"
             "Click a group title to fold it. Hover over a field for an explanation."
         )
         self.plots = QTabWidget()
         self.trace_plot = PlotPanel(ctx, navigation="minimal")
+        self.int_plot = PlotPanel(ctx)
         self.hist_plot = PlotPanel(ctx)
         self.lt_plot = PlotPanel(ctx)
         self.flid_plot = PlotPanel(ctx)
@@ -253,16 +260,20 @@ class PTUTab(BaseTab):
         self._build_trace_group()
         self._build_roi_group()
         self._build_state_group()
+        self._build_intensity_group()
         self._build_fit_group()
         self._build_lifetime_group()
         self._build_flid_group()
 
         self.plots.addTab(self.trace_plot, "Time trace && ROIs")
+        self.plots.addTab(self.int_plot, "Intensity histogram")
         self.plots.addTab(self.hist_plot, "Lifetime histogram")
         self.plots.addTab(self.lt_plot, "Lifetime trace")
         self.plots.addTab(self.flid_plot, "FLID maps")
         self.content_layout.addWidget(self.plots)
         self.trace_plot.set_export_provider(self._trace_payload)
+        self.int_plot.set_export_provider(self._intensity_payload)
+        self.plots.currentChanged.connect(self._plot_tab_changed)
         self.hist_plot.set_export_provider(self._histogram_payload)
         self.lt_plot.set_export_provider(self._lifetime_payload)
         self.flid_plot.set_export_provider(self._flid_payload)
@@ -270,7 +281,8 @@ class PTUTab(BaseTab):
         # the ROI selected for the CSV export.
         self.flid_plot.set_figure_provider(self._flid_figure_info)
         self.flid_plot.canvas.mpl_connect("button_press_event", self._flid_clicked)
-        for panel in (self.trace_plot, self.hist_plot, self.lt_plot, self.flid_plot):
+        for panel in (self.trace_plot, self.int_plot, self.hist_plot, self.lt_plot,
+                      self.flid_plot):
             panel.show_message("Open a .ptu file to start.")
         self._set_enabled(False)
 
@@ -617,6 +629,36 @@ class PTUTab(BaseTab):
                                          "count form the 'off' state.")
         layout.addWidget(f)
         f.changed.connect(self._draw_trace)
+        f.changed.connect(self._update_intensity)
+
+    def _build_intensity_group(self) -> None:
+        layout = self.add_group("Intensity histogram", collapsible=True, collapsed=True)
+        layout.addWidget(self._small(
+            "How often each count level occurs in the time trace: one panel for the "
+            "whole time window and one per ROI. Uses the bin time of the displayed "
+            "trace; ROIs select bins by time window and count range."))
+        f = self.int_form = ParamForm()
+        f.add_optional_float("width", "Histogram bin width", None, default=1.0,
+                             minimum=1.0, maximum=1e9, step=1, decimals=0,
+                             suffix=" counts", auto_text="auto",
+                             tooltip="Range of counts per time bin collected in one "
+                                     "histogram bin. Unchecked: a whole number chosen "
+                                     f"for about {intensity_model.AUTO_BINS} histogram "
+                                     "bins (1 for low count rates). All panels share "
+                                     "the same bins.")
+        f.add_choice("scale", "Y axis", intensity_model.INTENSITY_SCALES, "fraction",
+                     tooltip="Fraction of time bins: every histogram sums to 1, so ROIs "
+                             "of different length can be compared.\nNumber of time "
+                             "bins: how many time bins have that count level.")
+        f.add_bool("log", "Log scale", False, text="logarithmic y axis",
+                   tooltip="Shows rare count levels (e.g. short on or off periods).")
+        f.add_bool("window", "Whole time window", True, text="show also with ROIs",
+                   tooltip="Show the histogram of the whole time window above the ROI "
+                           "histograms. Without ROIs it is always shown.")
+        f.changed.connect(self._update_intensity)
+        layout.addWidget(f)
+        self.int_note = self._small("")
+        layout.addWidget(self.int_note)
 
     def _build_fit_group(self) -> None:
         layout = self.add_group("Lifetime fit", collapsible=True)
@@ -1188,6 +1230,7 @@ class PTUTab(BaseTab):
         self.lt_form.set_choices("region", self._region_options())
         self.flid_form.set_choices("region", self._flid_region_options())
         self._publish_rois()
+        self._update_intensity()
 
     def _publish_rois(self) -> None:
         """Offer the ROIs of the displayed trace to the *Antibunching* tab."""
@@ -1351,6 +1394,9 @@ class PTUTab(BaseTab):
                                  "Press 'Update time trace' to apply them.")
         return params
 
+    def intensity_params(self) -> intensity_model.IntensityParams:
+        return intensity_model.IntensityParams(**self.int_form.values())
+
     def state_params(self) -> model.StateParams:
         v = self.state_form.values()
         return model.StateParams(off=v["off"] / 100.0, on=v["on"] / 100.0)
@@ -1384,6 +1430,8 @@ class PTUTab(BaseTab):
         if kind != "ptu":
             return
         self.trace = self.lifetime = self.preview_hist = self.flid_result = None
+        self.intensity = None
+        self.int_note.setText("")
         self.preview_payload = None
         self.fits = []
         self._clear_fit_tables()
@@ -1411,13 +1459,15 @@ class PTUTab(BaseTab):
         if handle is None:
             self.file_label.setText("No PTU file loaded.")
             self._set_enabled(False)
-            for panel in (self.trace_plot, self.hist_plot, self.lt_plot, self.flid_plot):
+            for panel in (self.trace_plot, self.int_plot, self.hist_plot, self.lt_plot,
+                      self.flid_plot):
                 panel.show_message("Open a .ptu file to start.")
             return
         self.file_label.setText(handle.name)
         if handle.reader.is_cw:
             self._set_enabled(False)
-            for panel in (self.trace_plot, self.hist_plot, self.lt_plot, self.flid_plot):
+            for panel in (self.trace_plot, self.int_plot, self.hist_plot, self.lt_plot,
+                      self.flid_plot):
                 panel.show_message("This is a continuous-wave file: it has no lifetime "
                                    "axis, so time-binned and lifetime analysis are not "
                                    "possible.")
@@ -1471,6 +1521,7 @@ class PTUTab(BaseTab):
             self.ctx.log.info(f"Bin time changed: ROI count ranges scaled by {factor:g}.")
         self._fill_triggers()
         self._draw_trace()
+        self._update_intensity()
         self._fill_roi_triggers()
         self._update_same_note()
         self._publish_rois()
@@ -1786,6 +1837,11 @@ class PTUTab(BaseTab):
         payload.metadata["rois"] = [dict(r) for r in self.rois]
         return payload
 
+    def _intensity_payload(self):
+        if self.intensity is None or self.trace is None:
+            return None
+        return intensity_model.intensity_payload(self.intensity, self.trace, self.rois)
+
     def _histogram_payload(self):
         if self.fits:
             return model.fits_payload(self.fits)
@@ -1880,6 +1936,70 @@ class PTUTab(BaseTab):
         self._draw_cut()
         panel.draw()
         self.roi_editor.attach(ax)
+
+    def _update_intensity(self) -> None:
+        """Redraw the intensity histogram now if it is shown, else when it is."""
+        if not hasattr(self, "int_plot"):
+            return
+        self._intensity_dirty = True
+        if self.plots.currentWidget() is self.int_plot:
+            self._draw_intensity()
+
+    def _plot_tab_changed(self, _index: int) -> None:
+        if self._intensity_dirty and self.plots.currentWidget() is self.int_plot:
+            self._draw_intensity()
+
+    def _draw_intensity(self) -> None:
+        self._intensity_dirty = False
+        if self.trace is None:
+            self.intensity = None
+            return
+        result = self.intensity = intensity_model.compute_intensity(
+            self.trace, self.rois, self.intensity_params(), self.state_params())
+        note = (f"Bin time {result.bintime * 1e3:g} ms, histogram bin width "
+                f"{result.width:g} counts.")
+        if result.skipped:
+            note += (f" {result.skipped} time bin(s) shorter than the bin time "
+                     "(end of the file) left out.")
+        self.int_note.setText(note)
+        panel = self.int_plot
+        panel.clear()
+        hists = result.histograms
+        n = len(hists)
+        # One column up to 4 panels; many ROIs (e.g. from triggers) form a grid.
+        ncols = 1 if n <= 4 else math.ceil(math.sqrt(n))
+        nrows = math.ceil(n / ncols)
+        axes = panel.figure.subplots(nrows, ncols, sharex=True, squeeze=False)
+        scale = result.params.scale
+        ylabel = dict(intensity_model.INTENSITY_SCALES)[scale]
+        styles = {"on": "--", "off": ":"}
+        for k, ax in enumerate(axes.ravel()):
+            if k >= n:
+                ax.set_visible(False)
+                continue
+            hist = hists[k]
+            colour = "0.35" if hist.roi is None else roi_colour(hist.roi)
+            values = hist.values(scale)
+            ax.stairs(values, result.edges, fill=True, color=colour, alpha=0.3)
+            ax.stairs(values, result.edges, color=colour, linewidth=1.0)
+            ax.set_title(intensity_model.stats_text(hist), fontsize="small", color=colour)
+            for key, value in result.thresholds.items():
+                ax.axvline(value, color="k", linestyle=styles.get(key, "-"), linewidth=1.0,
+                           label=f"{key} threshold ({value:g})")
+            if result.params.log:
+                ax.set_yscale("log")
+            ax.grid(True, alpha=0.3)
+            if k == 0 and result.thresholds:
+                ax.legend(loc="upper right", fontsize="x-small")
+            col = k % ncols
+            if col == 0:
+                ax.set_ylabel(ylabel)
+            if k + ncols >= n:  # lowest panel of its column
+                ax.tick_params(labelbottom=True)
+                ax.set_xlabel(f"Counts / {result.bintime * 1e3:g} ms")
+        panel.figure.suptitle(
+            f"Intensity histogram: {self.trace.signal.label}", fontsize="medium")
+        panel.draw()
 
     def _draw_histogram(self) -> None:
         panel = self.hist_plot

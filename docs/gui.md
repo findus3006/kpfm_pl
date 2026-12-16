@@ -68,7 +68,7 @@ main results (fitted lifetimes, time shift, ROI bounds, statistics, …).
 ## PL lifetime (PTU)
 
 Everything about one `.ptu` file in one tab: time trace, regions of interest
-(ROIs), lifetime fits, lifetime trace and FLID maps (like
+(ROIs), intensity histograms, lifetime fits, lifetime trace and FLID maps (like
 `examples/example_ptu.py` and `examples/example_flid.py`). Click a group
 title on the left to fold it away. The method behind the fits is explained
 in [lifetime_fitting.md](lifetime_fitting.md).
@@ -176,6 +176,37 @@ of the fits and are subtracted before mean arrival times are taken.
 - **On/off states**: bins above *On state* (% of the maximum) form the on
   state, bins below *Off state* the off state. The thresholds are drawn on
   the trace.
+
+### Intensity histogram
+
+The plot tab *Intensity histogram* shows how often each count level occurs
+in the time trace: the time bins of the displayed trace are sorted by their
+number of photons. A blinking emitter shows one peak per intensity state
+(e.g. an off peak near the dark counts and an on peak), an ensemble one
+broad peak. It is computed from the displayed trace, so it always uses the
+trace's bin time (change *Bin time* and press *Update time trace* for
+another one), and it also works for T2 files without laser pulses.
+
+- One panel for the whole time window and **one panel per ROI** in the ROI's
+  colour (5 ROIs give 5 ROI panels). A time bin belongs to an ROI with the
+  same rule as for the fits: it lies in the ROI's time window *and* its
+  counts lie in the ROI's count range. With more than four panels they are
+  arranged in a grid. All panels share the same histogram bins and counts
+  axis.
+- The title of every panel gives the mean and the standard deviation of the
+  counts per time bin and the number of time bins N.
+- The on/off thresholds of *On/off states* are drawn as vertical lines
+  (dashed: on, dotted: off) when they are set.
+- Settings (group *Intensity histogram* on the left): *Histogram bin width*
+  in counts (unchecked: a whole number giving about 100 histogram bins, 1
+  for low count rates); *Y axis* *Fraction of time bins* (each histogram
+  sums to 1, so ROIs of different length compare; default) or *Number of
+  time bins*; *Log scale*; *Whole time window* also with ROIs.
+- The last time bin of a file is usually shorter than the bin time and holds
+  fewer photons; such bins are left out (the note below the settings says
+  how many).
+
+The plot follows the ROIs, the on/off states and the settings at once.
 
 ### Fitting a lifetime
 
@@ -417,7 +448,10 @@ ROI (`<file>_FLID_ROI1`).
 
 ### Exports
 
-The time trace (with ROIs and trigger times), the lifetime histogram (before
+The time trace (with ROIs and trigger times), the intensity histogram (one
+row per histogram bin with the number and the fraction of time bins of the
+window and of every ROI; mean, standard deviation and N per region in the
+metadata), the lifetime histogram (before
 a fit the histogram, after a fit the fitted histogram(s) with fit curve and
 weighted residuals), the lifetime trace and the FLID maps, each with all
 parameters including the advanced fit settings. The suggested file names
