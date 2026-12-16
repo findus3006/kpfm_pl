@@ -35,7 +35,14 @@ although the package imports, the installation predates the GUI: run
     **Ctrl** for y only) and **middle-button drag** to pan,
   - **Save figure…** (PNG, SVG or PDF) and **Export data (CSV)…**.
 - **Settings** menu: **Advanced fit settings…** of the *PL lifetime* tab
-  (see below).
+  (see below), and two tick boxes for the *PL lifetime* tab:
+  **Auto-compute intensity histograms** and **Auto-compute lifetime
+  histogram** (both on by default; the choice is remembered at the next
+  start). Turn them off for large files or many ROIs, where recomputing after
+  every change is slow; the histograms are then made with the buttons
+  *Compute intensity histogram* (group *Intensity histogram*) and *Compute
+  lifetime histogram* (group *Lifetime fit*), which only appear while the
+  setting is off.
 - **Log** (bottom): what the program did, plus warnings (orange) and errors
   (red). If something looks wrong, check here first.
 - **Status bar**: the loaded files, the running computation with a progress
@@ -206,7 +213,17 @@ another one), and it also works for T2 files without laser pulses.
   fewer photons; such bins are left out (the note below the settings says
   how many).
 
-The plot follows the ROIs, the on/off states and the settings at once.
+The plot follows the ROIs, the on/off states and the settings at once
+(unless *Settings → Auto-compute intensity histograms* is off: then the plot
+asks you to press *Compute intensity histogram* after every change instead of
+showing outdated panels).
+
+**Pop-out windows.** Double-click a panel, or choose it under *Region* and
+press *Pop out histogram*, to open that histogram in its own window: full
+toolbar (zoom, pan, Home), its own *Histogram bin width* (automatic for that
+region's counts alone, so a dim ROI gets fine bins), *Y axis* and *Log
+scale*, and its own figure and CSV export. The window keeps the histogram it
+was opened with; later ROI changes do not alter it.
 
 ### Fitting a lifetime
 
@@ -217,7 +234,10 @@ fit window starts: *Falling edge (fraction)* after the maximum where the decay
 has fallen to *Edge fraction* of it, *Inflection point* at the steepest point
 of the falling edge (both leave the rising edge out), or *Manual* (drag
 across the histogram plot to set start and end). Then *Fit lifetime*. The fit
-works on the raw counts.
+works on the raw counts. With *Settings → Auto-compute lifetime histogram*
+off, *Update time trace* no longer computes the histogram shown before a fit;
+*Compute lifetime histogram* shows the histogram chosen under *Histogram of*
+(replacing a fit in the plot).
 
 **The results.**
 

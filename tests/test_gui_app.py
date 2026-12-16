@@ -143,7 +143,10 @@ def test_settings_menu_opens_the_advanced_fit_settings(window, monkeypatch):
 
     tab = window.tab_widgets[0]
     actions = window.settings_menu.actions()
-    assert [a.text() for a in actions] == ["&Advanced fit settings…"]
+    assert [a.text() for a in actions if not a.isSeparator()] == [
+        "&Advanced fit settings…", "Auto-compute &intensity histograms",
+        "Auto-compute &lifetime histogram"]
+    assert [a.isCheckable() for a in actions if not a.isSeparator()] == [False, True, True]
     assert not hasattr(tab, "options_button")          # moved out of the tab
     assert tab.options_label.text() == "Advanced: defaults"
 

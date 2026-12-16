@@ -42,6 +42,7 @@ from ..models import intensity as intensity_model
 from ..models import ptu as model
 from .base import BaseTab
 from .flid_window import FlidWindow
+from .intensity_window import IntensityWindow, draw_intensity_panel
 from .rois import RoiEditor, roi_colour
 
 __all__ = ["PTUTab"]
@@ -49,6 +50,14 @@ __all__ = ["PTUTab"]
 #: Settings keys of the IRF file and its checkbox (remembered across sessions).
 _IRF_PATH_KEY = "ptu/irf_path"
 _IRF_USE_KEY = "ptu/irf_use"
+_AUTO_INTENSITY_KEY = "ptu/auto_intensity_histogram"
+_AUTO_LIFETIME_KEY = "ptu/auto_lifetime_histogram"
+_AUTO_INTENSITY_TEXT = "Auto-compute &intensity histograms"
+_AUTO_LIFETIME_TEXT = "Auto-compute &lifetime histogram"
+_INTENSITY_STALE = ("Intensity histograms are not computed automatically (Settings menu).\n"
+                    "Press 'Compute intensity histogram'.")
+_LIFETIME_STALE = ("The lifetime histogram is not computed automatically (Settings menu).\n"
+                   "Press 'Compute lifetime histogram' or 'Fit lifetime'.")
 
 _START_KINDS = (("time", "Time"), ("trigger", "Trigger"))
 _SHIFT_KINDS = (("off", "Off"), ("auto", "Auto (peak at 5 ns)"), ("manual", "Manual"))
@@ -226,7 +235,11 @@ class PTUTab(BaseTab):
         self.intensity: intensity_model.IntensityResult | None = None
         # The intensity histogram is redrawn lazily, when its plot tab is shown.
         self._intensity_dirty = False
-        self._popouts: list[FlidWindow] = []   # open pop-out map windows
+        # Whether the histograms follow every change (Settings menu, remembered).
+        self.auto_intensity = self._setting_bool(_AUTO_INTENSITY_KEY, True)
+        self.auto_lifetime_histogram = self._setting_bool(_AUTO_LIFETIME_KEY, True)
+        self._popouts: list[QWidget] = []      # open pop-out windows (FLID, intensity)
+        self._int_axes: dict = {}              # intensity panel axes -> histogram index
         self._flid_axes: dict = {}             # FLID map axes -> (entry, method)
         self.fit_options = model.FitOptions()
         self.irf = None                        # LoadedFile of the IRF recording
@@ -274,6 +287,7 @@ class PTUTab(BaseTab):
         self.trace_plot.set_export_provider(self._trace_payload)
         self.int_plot.set_export_provider(self._intensity_payload)
         self.plots.currentChanged.connect(self._plot_tab_changed)
+        self.int_plot.canvas.mpl_connect("button_press_event", self._intensity_clicked)
         self.hist_plot.set_export_provider(self._histogram_payload)
         self.lt_plot.set_export_provider(self._lifetime_payload)
         self.flid_plot.set_export_provider(self._flid_payload)
@@ -659,6 +673,24 @@ class PTUTab(BaseTab):
         layout.addWidget(f)
         self.int_note = self._small("")
         layout.addWidget(self.int_note)
+        self.int_compute_button = self.add_button(
+            layout, "Compute intensity histogram", self.compute_intensity,
+            tooltip="Compute and show the intensity histograms with the current trace, "
+                    "ROIs and settings. Only shown when 'Auto-compute intensity "
+                    "histograms' (Settings menu) is off.")
+        self.int_compute_button.setVisible(not self.auto_intensity)
+        self.int_compute_button.setEnabled(False)
+        form = QFormLayout()
+        self.int_region = QComboBox()
+        self.int_region.setToolTip("Which histogram 'Pop out histogram' opens.")
+        form.addRow("Region", self.int_region)
+        layout.addLayout(form)
+        self.int_popout_button = self.add_button(
+            layout, "Pop out histogram", self.pop_out_selected_intensity,
+            tooltip="Open the histogram of the selected region in its own window, with "
+                    "zoom/pan and its own bin width, y axis and log scale. "
+                    "Double-clicking a panel does the same.")
+        self.int_popout_button.setEnabled(False)
 
     def _build_fit_group(self) -> None:
         layout = self.add_group("Lifetime fit", collapsible=True)
@@ -704,6 +736,12 @@ class PTUTab(BaseTab):
             "Change them via Settings → Advanced fit settings.")
         layout.addWidget(self.options_label)
         self._show_options()
+        self.preview_button = self.add_button(
+            layout, "Compute lifetime histogram", self.compute_lifetime_histogram,
+            tooltip="Show the lifetime histogram chosen under 'Histogram of' without "
+                    "fitting. Only shown when 'Auto-compute lifetime histogram' "
+                    "(Settings menu) is off.")
+        self.preview_button.setVisible(not self.auto_lifetime_histogram)
         self.fit_button = self.add_button(layout, "Fit lifetime", self.run_fit, primary=True)
         # Results: one row per component (τ, fractions, amplitudes), then a
         # parameter/value list of the fit quality, background and window.
@@ -1261,7 +1299,7 @@ class PTUTab(BaseTab):
     def _set_enabled(self, enabled: bool) -> None:
         for button in (self.trace_button, self.fit_button, self.lt_button,
                        self.flid_button, self.roi_editor.add_button,
-                       self.trigger_roi_button):
+                       self.trigger_roi_button, self.preview_button):
             button.setEnabled(enabled)
 
     # ---------------------------------------------------------- trigger ROIs
@@ -1342,6 +1380,33 @@ class PTUTab(BaseTab):
                  "Initial guesses and bounds of lifetimes and amplitudes, weighting and "
                  "robust losses of the PL lifetime tab (lifetime fit, lifetime trace and "
                  "FLIDs).")]
+
+    def settings_toggles(self) -> list[tuple[str, bool, Callable[[bool], None], str]]:
+        return [(_AUTO_INTENSITY_TEXT, self.auto_intensity, self.set_auto_intensity,
+                 "PL lifetime tab: redraw the intensity histograms after every change of "
+                 "the trace, the ROIs, the on/off states or their settings. Off: press "
+                 "'Compute intensity histogram'. Remembered between sessions."),
+                (_AUTO_LIFETIME_TEXT, self.auto_lifetime_histogram,
+                 self.set_auto_lifetime_histogram,
+                 "PL lifetime tab: compute the lifetime histogram with every 'Update time "
+                 "trace'. Off: press 'Compute lifetime histogram' (or fit). Remembered "
+                 "between sessions.")]
+
+    def _setting_bool(self, key: str, default: bool) -> bool:
+        value = self.ctx.settings.value(key, "true" if default else "false")
+        return str(value).lower() == "true"
+
+    def set_auto_intensity(self, on: bool) -> None:
+        self.auto_intensity = bool(on)
+        self.ctx.settings.setValue(_AUTO_INTENSITY_KEY, "true" if on else "false")
+        self.int_compute_button.setVisible(not on)
+        if on:
+            self._update_intensity()
+
+    def set_auto_lifetime_histogram(self, on: bool) -> None:
+        self.auto_lifetime_histogram = bool(on)
+        self.ctx.settings.setValue(_AUTO_LIFETIME_KEY, "true" if on else "false")
+        self.preview_button.setVisible(not on)
 
     def edit_fit_options(self) -> None:
         dialog = FitOptionsDialog(self.fit_options, self)
@@ -1432,6 +1497,7 @@ class PTUTab(BaseTab):
         self.trace = self.lifetime = self.preview_hist = self.flid_result = None
         self.intensity = None
         self.int_note.setText("")
+        self._int_axes = {}
         self.preview_payload = None
         self.fits = []
         self._clear_fit_tables()
@@ -1491,6 +1557,7 @@ class PTUTab(BaseTab):
             return
         states, fit, shift = self.state_params(), self.fit_params(), self.shift_value()
         channels = self.channel_value()
+        preview = self.auto_lifetime_histogram
         # Counts per bin grow with the bin time, so ROI count ranges are rescaled.
         factor = (params.bintime / self.trace.params.bintime
                   if self.trace is not None and self.rois else 1.0)
@@ -1503,9 +1570,11 @@ class PTUTab(BaseTab):
             if not result.has_lifetime:
                 # T2 file without laser pulses: a time trace, but no histogram.
                 return result, None, None, factor, shift, channels
-            preview = model.preview_histogram(handle, params, fit, states, rois)
-            payload = model.histogram_payload(preview, str(handle.path), params, states, rois)
-            return result, preview, payload, factor, shift, channels
+            if not preview:
+                return result, None, None, factor, shift, channels
+            hist = model.preview_histogram(handle, params, fit, states, rois)
+            payload = model.histogram_payload(hist, str(handle.path), params, states, rois)
+            return result, hist, payload, factor, shift, channels
 
         self.run_job(f"Time trace of {handle.name}", job, self._trace_done,
                      disable=[self.trace_button])
@@ -1529,18 +1598,51 @@ class PTUTab(BaseTab):
         self.fits = []
         self._clear_fit_tables()
         lifetime = self.trace.has_lifetime
-        for button in (self.fit_button, self.lt_button, self.flid_button):
+        for button in (self.fit_button, self.lt_button, self.flid_button,
+                       self.preview_button):
             button.setEnabled(lifetime)
         if not lifetime:
             self.preview_hist = None
             for panel in (self.hist_plot, self.lt_plot, self.flid_plot):
                 panel.show_message(_NO_LIFETIME_MESSAGE)
             return
+        if hist is None:   # not computed automatically
+            self.preview_hist = None
+            self.hist_plot.show_message(_LIFETIME_STALE)
+        else:
+            self.preview_hist = (model.shifted_histogram_x(hist),
+                                 np.asarray(hist.y, dtype=float), hist.label)
+            self._draw_histogram()
+        self._update_lt_fields()
+        self._update_flid_note()
+
+    def compute_lifetime_histogram(self) -> None:
+        """Show the lifetime histogram of 'Histogram of' for the displayed trace."""
+        handle = self._handle()
+        params = self.analysis_params()
+        if handle is None or params is None:
+            return
+        states, fit, rois = self.state_params(), self.fit_params(), list(self.rois)
+        shift, channels = self._applied_shift, self._applied_channels
+
+        def job(progress):
+            model.apply_channels(handle, channels)
+            model.apply_lifetime_shift(handle, shift)
+            hist = model.preview_histogram(handle, params, fit, states, rois)
+            return hist, model.histogram_payload(hist, str(handle.path), params, states, rois)
+
+        self.run_job(f"Lifetime histogram of {handle.name}", job, self._preview_done,
+                     disable=[self.preview_button, self.fit_button])
+
+    def _preview_done(self, value) -> None:
+        hist, self.preview_payload = value
+        # The histogram replaces the fit in the plot (the BIC comparison keeps it).
+        self.fits = []
+        self._clear_fit_tables()
         self.preview_hist = (model.shifted_histogram_x(hist), np.asarray(hist.y, dtype=float),
                              hist.label)
         self._draw_histogram()
-        self._update_lt_fields()
-        self._update_flid_note()
+        self.plots.setCurrentWidget(self.hist_plot)
 
     def run_fit(self) -> None:
         handle = self._handle()
@@ -1939,11 +2041,76 @@ class PTUTab(BaseTab):
 
     def _update_intensity(self) -> None:
         """Redraw the intensity histogram now if it is shown, else when it is."""
-        if not hasattr(self, "int_plot"):
+        if not hasattr(self, "int_compute_button"):
+            return
+        self._fill_intensity_regions()
+        self.int_compute_button.setEnabled(self.trace is not None)
+        if not self.auto_intensity:
+            # Show no outdated panels: the user computes on demand.
+            self._intensity_dirty = False
+            self.intensity = None
+            self._int_axes = {}
+            if self.trace is not None:
+                self.int_plot.show_message(_INTENSITY_STALE)
             return
         self._intensity_dirty = True
         if self.plots.currentWidget() is self.int_plot:
             self._draw_intensity()
+
+    def compute_intensity(self) -> None:
+        """Compute and show the intensity histograms now (button / pop-out)."""
+        if self.trace is None:
+            return
+        self._draw_intensity()
+        self.plots.setCurrentWidget(self.int_plot)
+
+    def _intensity_regions(self) -> list[tuple[int, str]]:
+        """``(ROI index or -1 for the whole window, name)`` of the shown histograms."""
+        rois = self.rois
+        regions = [(-1, "Whole time window")] if (not rois or self.int_form.value("window"))             else []
+        return regions + [(i, f"ROI {i + 1}") for i in range(len(rois))]
+
+    def _fill_intensity_regions(self) -> None:
+        combo = self.int_region
+        chosen = combo.currentData()
+        combo.blockSignals(True)
+        combo.clear()
+        for data, text in self._intensity_regions():
+            combo.addItem(text, data)
+        index = combo.findData(chosen)
+        combo.setCurrentIndex(max(index, 0))
+        combo.blockSignals(False)
+        self.int_popout_button.setEnabled(self.trace is not None and combo.count() > 0)
+
+    def pop_out_selected_intensity(self) -> IntensityWindow | None:
+        """Open the histogram of the region chosen under 'Region' in its own window."""
+        if self.trace is None:
+            return None
+        if self._intensity_dirty or self.intensity is None:
+            self._draw_intensity()
+        data = self.int_region.currentData()
+        roi = None if data is None or data < 0 else int(data)
+        for k, hist in enumerate(self.intensity.histograms):
+            if hist.roi == roi:
+                return self.pop_out_intensity(k)
+        return None
+
+    def pop_out_intensity(self, index: int) -> IntensityWindow:
+        result, trace, rois = self.intensity, self.trace, [dict(r) for r in self.rois]
+        hist = result.histograms[index]
+        title = f"{hist.name}: intensity histogram ({trace.signal.label})"
+        window = IntensityWindow(
+            self.ctx, result, index, title,
+            lambda single: intensity_model.intensity_payload(single, trace, rois), self,
+            source=trace.signal.label)
+        self._popouts.append(window)
+        window.destroyed.connect(lambda _=None, w=window: self._forget_popout(w))
+        window.show()
+        return window
+
+    def _intensity_clicked(self, event) -> None:
+        if event.dblclick and event.inaxes in self._int_axes:
+            self.pop_out_intensity(self._int_axes[event.inaxes])
 
     def _plot_tab_changed(self, _index: int) -> None:
         if self._intensity_dirty and self.plots.currentWidget() is self.int_plot:
@@ -1970,27 +2137,14 @@ class PTUTab(BaseTab):
         ncols = 1 if n <= 4 else math.ceil(math.sqrt(n))
         nrows = math.ceil(n / ncols)
         axes = panel.figure.subplots(nrows, ncols, sharex=True, squeeze=False)
-        scale = result.params.scale
-        ylabel = dict(intensity_model.INTENSITY_SCALES)[scale]
-        styles = {"on": "--", "off": ":"}
+        ylabel = dict(intensity_model.INTENSITY_SCALES)[result.params.scale]
+        self._int_axes = {}
         for k, ax in enumerate(axes.ravel()):
             if k >= n:
                 ax.set_visible(False)
                 continue
-            hist = hists[k]
-            colour = "0.35" if hist.roi is None else roi_colour(hist.roi)
-            values = hist.values(scale)
-            ax.stairs(values, result.edges, fill=True, color=colour, alpha=0.3)
-            ax.stairs(values, result.edges, color=colour, linewidth=1.0)
-            ax.set_title(intensity_model.stats_text(hist), fontsize="small", color=colour)
-            for key, value in result.thresholds.items():
-                ax.axvline(value, color="k", linestyle=styles.get(key, "-"), linewidth=1.0,
-                           label=f"{key} threshold ({value:g})")
-            if result.params.log:
-                ax.set_yscale("log")
-            ax.grid(True, alpha=0.3)
-            if k == 0 and result.thresholds:
-                ax.legend(loc="upper right", fontsize="x-small")
+            draw_intensity_panel(ax, result, k, legend=k == 0)
+            self._int_axes[ax] = k
             col = k % ncols
             if col == 0:
                 ax.set_ylabel(ylabel)
@@ -1998,7 +2152,8 @@ class PTUTab(BaseTab):
                 ax.tick_params(labelbottom=True)
                 ax.set_xlabel(f"Counts / {result.bintime * 1e3:g} ms")
         panel.figure.suptitle(
-            f"Intensity histogram: {self.trace.signal.label}", fontsize="medium")
+            f"Intensity histogram: {self.trace.signal.label}\nDouble-click a panel to "
+            "open it in its own window (zoom, pan, own bin width).", fontsize="medium")
         panel.draw()
 
     def _draw_histogram(self) -> None:

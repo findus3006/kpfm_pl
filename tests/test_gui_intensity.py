@@ -98,26 +98,34 @@ DATA_DIR = Path(__file__).parents[1] / "examples" / "Test data"
 PULSE = DATA_DIR / "ptu_test2_LaserPulse(DR1_800nW_1200_ChargeAccu_000).ptu"
 
 
+def _settings(tmp_path):
+    from PySide6.QtCore import QSettings
+
+    return QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+
+
 @pytest.fixture
-def tab(qtbot, tmp_path):
+def window(qtbot, tmp_path):
     pytest.importorskip("PySide6")
     pytest.importorskip("pytestqt")
     if not PULSE.exists():
         pytest.skip("PTU test file missing")
-    from PySide6.QtCore import QSettings
-
     from kpfm_pl.gui.app import MainWindow
 
-    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
-    win = MainWindow(settings=settings)
+    win = MainWindow(settings=_settings(tmp_path))
     qtbot.addWidget(win)
     tab = win.tab_widgets[0]
     tab.trace_form.set_value("bintime", 1.0)
     win.ctx.load_file("ptu", PULSE)
     qtbot.waitUntil(lambda: tab.trace is not None and not win.runner.busy, timeout=60000)
-    yield tab
+    yield win
     win.runner.cancel_all()
     win.runner.wait(10000)
+
+
+@pytest.fixture
+def tab(window):
+    return window.tab_widgets[0]
 
 
 def test_tab_draws_one_panel_per_roi_lazily(tab, tmp_path, monkeypatch):
@@ -147,3 +155,84 @@ def test_tab_draws_one_panel_per_roi_lazily(tab, tmp_path, monkeypatch):
     text = target.read_text(encoding="utf-8")
     assert text.startswith("# analysis: PTU intensity histogram")
     assert "roi5_fraction" in text
+
+
+def test_pop_out_keeps_its_histogram_and_own_settings(tab, qtbot, tmp_path, monkeypatch):
+    rois = [{"x_min": 100.0, "x_max": 300.0, "y_min": 0.0, "y_max": 1e6},
+            {"x_min": 400.0, "x_max": 600.0, "y_min": 0.0, "y_max": 1e6}]
+    tab.set_rois(rois)
+    assert [tab.int_region.itemText(i) for i in range(tab.int_region.count())] == [
+        "Whole time window", "ROI 1", "ROI 2"]
+    tab.int_region.setCurrentIndex(2)
+    win = tab.pop_out_selected_intensity()       # computes first if needed
+    qtbot.addWidget(win)
+    assert win in tab._popouts
+    assert win.result.histograms[0].name == "ROI 2"
+    assert win.result.histograms[0].counts.tolist() ==         tab.intensity.histograms[2].counts.tolist()
+
+    win.form.set_values({"width": 5.0, "scale": "number", "log": True})
+    assert win.result.width == 5.0
+    assert win.ax.get_yscale() == "log"
+    assert win.ax.get_ylabel() == "Number of time bins"
+    # later ROI edits do not change the open window
+    n = win.result.histograms[0].n_bins
+    tab.set_rois(rois[:1])
+    assert win.result.histograms[0].n_bins == n
+
+    target = tmp_path / "roi2.csv"
+    monkeypatch.setattr(tab.ctx, "save_file_dialog", lambda *a, **k: str(target))
+    win.panel.export_csv_dialog()
+    text = target.read_text(encoding="utf-8")
+    assert "roi2_n_bins" in text and "window_n_bins" not in text
+
+    # double-click on a panel of the main plot
+    tab.plots.setCurrentWidget(tab.int_plot)
+    ax = next(iter(tab._int_axes))
+    from matplotlib.backend_bases import MouseEvent
+
+    canvas = tab.int_plot.canvas
+    x, y = ax.transAxes.transform((0.5, 0.5))
+    before = len(tab._popouts)
+    event = MouseEvent("button_press_event", canvas, x, y, button=1, dblclick=True)
+    canvas.callbacks.process("button_press_event", event)
+    assert len(tab._popouts) == before + 1
+    for w in list(tab._popouts):
+        qtbot.addWidget(w)
+
+
+def test_auto_compute_settings_toggle_and_are_remembered(window, tab, qtbot, tmp_path):
+    actions = window.settings_toggles
+    intensity = actions["Auto-compute intensity histograms"]
+    lifetime = actions["Auto-compute lifetime histogram"]
+    assert intensity.isChecked() and lifetime.isChecked()
+    assert tab.int_compute_button.isHidden()
+
+    intensity.setChecked(False)
+    assert not tab.int_compute_button.isHidden()
+    tab.set_rois([{"x_min": 100.0, "x_max": 300.0, "y_min": 0.0, "y_max": 1e6}])
+    tab.plots.setCurrentWidget(tab.int_plot)
+    assert tab.intensity is None                 # nothing computed automatically
+    tab.int_compute_button.click()
+    assert [h.name for h in tab.intensity.histograms] == ["Whole time window", "ROI 1"]
+    tab.int_form.set_value("log", True)          # a change hides the outdated panels
+    assert tab.intensity is None
+
+    lifetime.setChecked(False)
+    assert not tab.preview_button.isHidden()
+    tab.update_trace()
+    qtbot.waitUntil(lambda: not window.runner.busy, timeout=60000)
+    assert tab.preview_hist is None and tab.preview_payload is None
+    tab.preview_button.click()
+    qtbot.waitUntil(lambda: tab.preview_hist is not None and not window.runner.busy,
+                    timeout=60000)
+    assert tab.preview_payload is not None
+
+    # remembered for the next start
+    window.ctx.settings.sync()
+    from kpfm_pl.gui.app import MainWindow
+
+    other = MainWindow(settings=_settings(tmp_path))
+    qtbot.addWidget(other)
+    assert not other.tab_widgets[0].auto_intensity
+    assert not other.tab_widgets[0].auto_lifetime_histogram
+    assert not other.settings_toggles["Auto-compute intensity histograms"].isChecked()

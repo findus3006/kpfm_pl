@@ -174,5 +174,12 @@ class BaseTab(QWidget):
         """Entries ``(text, slot, tooltip)`` for the main window's Settings menu."""
         return []
 
+    def settings_toggles(self) -> list[tuple[str, bool, Callable[[bool], Any], str]]:
+        """Tick-box entries ``(text, checked, setter, tooltip)`` for the Settings menu.
+
+        ``setter`` is called with the new state whenever the entry is toggled.
+        """
+        return []
+
     def on_file_changed(self, kind: str, handle) -> None:
         """Called when a file of ``kind`` was loaded; override in subclasses."""

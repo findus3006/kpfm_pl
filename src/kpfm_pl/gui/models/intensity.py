@@ -36,6 +36,7 @@ __all__ = [
     "full_bins",
     "state_thresholds",
     "compute_intensity",
+    "single_region",
     "stats_text",
     "intensity_payload",
 ]
@@ -194,6 +195,26 @@ def compute_intensity(trace: TraceResult, rois: Sequence[dict[str, float]] = (),
                            histograms=result, params=params,
                            skipped=int(np.count_nonzero(~full)),
                            thresholds=state_thresholds(trace, states))
+
+
+def single_region(result: IntensityResult, index: int,
+                  params: IntensityParams | None = None) -> IntensityResult:
+    """The histogram ``result.histograms[index]`` alone, binned with ``params``.
+
+    Used by the pop-out window: an automatic width (``params.width`` ``None``)
+    is chosen for this region's counts only, so a dim ROI gets fine bins even
+    when the shared panels need wide ones.
+    """
+    hist = result.histograms[index]
+    params = params or result.params
+    counts = np.asarray(hist.counts, dtype=float)
+    width = float(params.width) if params.width else auto_width(counts)
+    edges = _edges(counts, width)
+    single = IntensityHistogram(hist.name, hist.roi, counts,
+                                np.histogram(counts, bins=edges)[0].astype(np.int64))
+    return IntensityResult(edges=edges, width=width, bintime=result.bintime,
+                           histograms=[single], params=params, skipped=result.skipped,
+                           thresholds=dict(result.thresholds))
 
 
 def stats_text(hist: IntensityHistogram) -> str:

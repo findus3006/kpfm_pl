@@ -155,6 +155,19 @@ class MainWindow(QMainWindow):
                 action.setStatusTip(tip)
                 action.triggered.connect(lambda _=False, s=slot: s())
                 self.settings_menu.addAction(action)
+        toggles = [entry for tab in self.tab_widgets for entry in tab.settings_toggles()]
+        if toggles:
+            self.settings_menu.addSeparator()
+        self.settings_toggles: dict[str, QAction] = {}
+        for text, checked, setter, tip in toggles:
+            action = QAction(text, self)
+            action.setCheckable(True)
+            action.setChecked(bool(checked))
+            action.setToolTip(tip)
+            action.setStatusTip(tip)
+            action.toggled.connect(setter)
+            self.settings_menu.addAction(action)
+            self.settings_toggles[text.replace("&", "")] = action
 
         help_menu = self.menuBar().addMenu("&Help")
         guide = QAction("Quick &guide", self)
