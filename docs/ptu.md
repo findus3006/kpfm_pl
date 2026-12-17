@@ -346,8 +346,17 @@ print(fit["tau_int"], fit["tau_int_err"])   # intensity-weighted mean lifetime (
 
 Without an IRF this is a **tail fit**: `n_exp` exponentials plus a constant
 background are fitted to the decay after its maximum, where the instrument
-response has died away. `t = 0` is at the histogram maximum. Why, and what
-it means for the amplitudes, is in
+response has died away.
+
+**Time zero.** `t = 0` is the **rising edge** of the histogram: the half
+height of the rise, i.e. the moment of excitation. The amplitudes `A` are
+the decay at that moment, so they compare between histograms (ROIs, powers,
+files). `fit["zero_ns"]` is the position of the rise on the lifetime axis,
+and `fit["shifted_histogram_x"]` is the time of every bin after it.
+`ptu.time_after_rise(hist)` gives the same axis without a fit. If a
+histogram has no rise (dark counts only), the maximum is used and a
+warning says so (`fit["zero_from"] == "maximum"`). Until version 1.24 `t = 0`
+was the highest bin; why that was changed is in
 [lifetime_fitting.md](lifetime_fitting.md#2-the-tail-fit).
 
 ### The fit window
@@ -355,11 +364,19 @@ it means for the amplitudes, is in
 | `mode` | The window starts |
 |--------|-------------------|
 | `"fraction"` (default) | after the maximum, where the smoothed decay has fallen to `fraction` (default `0.95`) of it |
-| `"inflection"` | at the steepest point of the falling edge (the maximum if there is none) |
-| `"manual"` | at `start` and ends at `end` (ns from the maximum; `end=None` = last bin) |
+| `"manual"` | at `start` and ends at `end`, in ns after the rise (default `start=1`; `end=None` = last bin) |
 
 `smoothing` (default 2 bins) is the Gaussian smoothing used to find the
-edge.
+edge. `"fraction"` follows the shape of the peak: on a flat, noisy top (slow
+decays, few photons) it starts at a different time after the rise in every
+histogram. For a series of histograms that will be compared, use
+`mode="manual"` with one `start` for all. The `"inflection"` mode was
+removed in version 1.24: it failed on decays with a high floor.
+
+If a component has fallen below 0.1 % of its amplitude by the start of the
+window, its amplitude is extrapolated over several decades and not
+determined by the data. `fit["warnings"]` then says so; fit fewer
+components or start the window earlier.
 
 ### The fit statistic
 
@@ -399,7 +416,7 @@ background every lifetime above half the laser period is reported in
 separable. See [lifetime_fitting.md, section 4](lifetime_fitting.md#4-the-background).
 
 `prerise=True` also fits the bins more than `prerise_gap` ns (default 2)
-before the maximum. They hold the tail of the previous laser pulse and enter
+before the rising edge. They hold the tail of the previous laser pulse and enter
 the fit at their time since that pulse, `t + T`, which extends the observed
 decay to almost the whole period: useful for decays that have not reached
 the background within one period. They are the first
@@ -579,7 +596,7 @@ They sit at the end of the window, or inside the decay after a
 fig, ax = plt.subplots()
 ax.semilogy(fit["shifted_histogram_x"], hist.y, "o", ms=2, label="Data")
 ax.semilogy(fit["t_fit"], fit["curve"], "r-", label=fit["label"])
-ax.set_xlabel("Time after the maximum (ns)"); ax.set_ylabel("Counts")
+ax.set_xlabel("Time after the rising edge (ns)"); ax.set_ylabel("Counts")
 ```
 
 ### Fit results
@@ -594,11 +611,12 @@ ax.set_xlabel("Time after the maximum (ns)"); ax.set_ylabel("Counts")
 | `background`, `background_err`, `fit_background` | background in counts per bin, its error, and whether it was fitted |
 | `weighting`, `statistic`, `mle_converged` | statistic actually used, and whether the maximum likelihood converged (`None` for least squares) |
 | `quality` | `reduced_chi_squared`, `chi_squared`, `dof`, `deviance`, `weighted_residuals`, `bic`, `n_points`, `n_params`, `r_squared`, … |
-| `warnings` | signs of over-fitting (empty if none) |
+| `warnings` | signs of over-fitting, and components that decayed before the window (empty if none) |
 | `curve`, `label` | model on the fitted points and a legend text |
-| `shifted_histogram_x` | the whole lifetime axis in ns, 0 at the maximum |
+| `shifted_histogram_x` | the whole lifetime axis in ns, 0 at the rising edge |
+| `zero_ns`, `zero_from` | position of the rise on the lifetime axis (ns) and `"rise"`, or `"maximum"` if no rise was found |
 | `t_fit`, `y_fit`, `t_model` | fitted times, counts, and the model times (`t + T` for the bins before the rise) |
-| `left_bound_ns` | start of the fit window (ns) |
+| `left_bound_ns` | start of the fit window (ns after the rise) |
 | `prerise`, `prerise_points`, `prerise_gap_ns` | bins before the rise: used, how many, gap |
 | `exclude_seam`, `excluded_ns`, `seam_points`, `seam_ns` | seam bins, see above |
 | `lifetime_shift_ns`, `channels` | applied lifetime shift and detector selection |

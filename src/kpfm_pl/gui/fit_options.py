@@ -75,8 +75,6 @@ def describe_options(options: FitOptions) -> str:
         parts.append(f"{options.loss} loss (scale {options.f_scale:g})")
         if "mle" in (options.weighting, options.bin_weighting):
             parts.append("MLE replaced by Poisson least squares")
-    if options.constrain_sum_A:
-        parts.append("sum(A) ≤ 1 (per-bin fits)")
     if options.mean_lifetime != "intensity":
         parts.append("amplitude-weighted mean lifetime")
     if not options.decay_correction:
@@ -161,13 +159,6 @@ class FitOptionsDialog(QDialog):
                     tooltip="Residual size where a robust loss starts to down-weight "
                             "points: in Poisson standard deviations, or as a fraction of "
                             "the histogram peak with weighting 'None'.")
-        f.add_bool("constrain_sum_A", "Constraint", False, text="sum(A) ≤ 1",
-                   tooltip="Keep the amplitudes of all components below one peak in total, "
-                           "so they stay fractions of the decay. Applied only to the "
-                           "normalised per-bin fits of the lifetime trace and the FLIDs. "
-                           "The lifetime fit works on raw counts and ignores it (its "
-                           "amplitudes are counts; see the % rows of the results table "
-                           "for fractions).")
         f.add_heading("Amplitudes and mean lifetime")
         f.add_choice("mean_lifetime", "Mean lifetime", MEAN_LIFETIMES, "intensity",
                      tooltip="How several exponentials are averaged into one lifetime, in "
@@ -251,7 +242,7 @@ class FitOptionsDialog(QDialog):
             cell.set_value(getattr(options, attr)[i])
         values = {"weighting": options.weighting, "bin_weighting": options.bin_weighting,
                   "loss": options.loss,
-                  "f_scale": options.f_scale, "constrain_sum_A": options.constrain_sum_A,
+                  "f_scale": options.f_scale,
                   "mean_lifetime": options.mean_lifetime,
                   "decay_correction": options.decay_correction,
                   "bic_threshold": options.bic_threshold, "amp_sigma": options.amp_sigma,

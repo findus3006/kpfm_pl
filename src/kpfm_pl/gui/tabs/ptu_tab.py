@@ -71,7 +71,8 @@ _SUMMARY_LABELS = {
     "bic": "BIC",
     "r_squared": "R²",
     "success": "Converged",
-    "fit_start_ns": "Fit start (ns)",
+    "zero": "Time zero (lifetime axis)",
+    "fit_start_ns": "Fit start (ns after the rise)",
     "fit_end_ns": "Fit end (ns)",
     "fit_points": "Fit points",
     "prerise_bins": "Bins before the rise",
@@ -128,16 +129,25 @@ _BINTIME_TOOLTIP = ("Width of the time bins that are fitted (one lifetime each).
                     "another bin time their count ranges are scaled by the ratio of the "
                     "bin times (approximate for blinking: a longer bin mixes on and off "
                     "periods). The displayed time trace keeps its bin time.")
+#: Shared part of every *Fit start* tooltip: the zero and the two modes.
+_FIT_START_TOOLTIP = (
+    "Times are measured from the rising edge of the histogram (0 ns = half height of "
+    "the rise, the moment of excitation); the fitted amplitudes refer to it.\n"
+    "Falling edge: start where the decay has fallen to 'Edge fraction' of its maximum. "
+    "Depends on the shape of the peak: on a flat, noisy top it moves from one histogram "
+    "to the next.\n"
+    "Manual: start/end in ns after the rise (default 1 ns). The same start for every "
+    "histogram keeps fits of several ROIs (e.g. a power series) comparable.")
 #: Appended to every *Fit start* tooltip: what the modes do with the IRF.
 _FIT_START_IRF_TOOLTIP = (
-    "\n\nWith 'use IRF (reconvolution)' only Manual matters: 'Falling edge' and "
-    "'Inflection point' both fit the whole laser period (rising edge included), "
-    "Manual fits only start…end. For Manual with the IRF, choose a negative start "
-    "so the rising edge and some bins before it are fitted.")
+    "\n\nWith 'use IRF (reconvolution)' only Manual matters: 'Falling edge' fits the "
+    "whole laser period (rising edge included), Manual fits only start…end. For Manual "
+    "with the IRF, choose a negative start so the rising edge and some bins before it "
+    "are fitted.")
 #: Appended to the *Edge fraction* / *Smoothing* tooltips.
 _EDGE_IRF_TOOLTIP = "\nNot used with the IRF."
-_PRERISE_GAP_TOOLTIP = ("The fitted bins before the rise end this far before the histogram "
-                        "maximum, which keeps the rising edge itself out of the fit.")
+_PRERISE_GAP_TOOLTIP = ("The fitted bins before the rise end this far before the rising "
+                        "edge (half height), which keeps the rise itself out of the fit.")
 _SEAM_TOOLTIP = ("Leave out the lifetime bins that are not fully inside one laser period: "
                  "bins past the period, its partly covered last bin (the period is not a "
                  "whole number of bins) and bins that never fill. They sit at the end of "
@@ -712,24 +722,24 @@ class PTUTab(BaseTab):
         f.add_choice("mode", "Fit start", model.FIT_MODES, "fraction",
                      tooltip="How the start of the fit window is chosen (the lifetime "
                              "trace and the FLID have their own fit windows).\n"
-                             "Manual: drag on the histogram plot or enter start/end."
-                             + _FIT_START_IRF_TOOLTIP)
+                             + _FIT_START_TOOLTIP + " Drag on the histogram plot or "
+                             "enter start/end." + _FIT_START_IRF_TOOLTIP)
         f.add_float("fraction", "Edge fraction", 0.95, maximum=1.0, step=0.05, decimals=2,
                     tooltip="Fit starts after the maximum, where the decay has fallen "
                             "to this fraction of the maximum." + _EDGE_IRF_TOOLTIP)
         f.add_float("smoothing", "Smoothing", 2.0, maximum=50, step=0.5, decimals=1,
                     tooltip="Smoothing applied to the histogram before locating the start."
                             + _EDGE_IRF_TOOLTIP)
-        f.add_float("start", "Start", 0.0, minimum=-1000, maximum=1000, step=0.5,
-                    decimals=2, suffix=" ns", tooltip="Fit window start, relative to the "
-                                                      "histogram maximum.")
+        f.add_float("start", "Start", 1.0, minimum=-1000, maximum=1000, step=0.5,
+                    decimals=2, suffix=" ns", tooltip="Fit window start in ns after the "
+                                                      "rising edge (half height of the rise).")
         f.add_optional_float("end", "End", None, maximum=1000, step=1, decimals=2,
                              suffix=" ns", auto_text="end of histogram",
-                             tooltip="Fit window end, relative to the histogram maximum.")
+                             tooltip="Fit window end in ns after the rising edge.")
         f.add_bool("prerise", "Before the rise", False, text="also fit these bins",
                    tooltip=_PRERISE_TOOLTIP + "\nNot used with the IRF, which fits the "
                                               "whole period anyway.")
-        f.add_float("prerise_gap", "Gap before maximum", 2.0, maximum=1000, step=0.5,
+        f.add_float("prerise_gap", "Gap before rise", 2.0, maximum=1000, step=0.5,
                     decimals=2, suffix=" ns", tooltip=_PRERISE_GAP_TOOLTIP)
         f.add_bool("exclude_seam", "Seam bins", True, text="leave out (auto-detected)",
                    tooltip=_SEAM_TOOLTIP)
@@ -789,11 +799,12 @@ class PTUTab(BaseTab):
                   tooltip="Merge this many lifetime channels before fitting "
                           "(helps with few photons per bin).")
         f.add_heading("Fit window", tooltip="Which part of every decay (ns after the "
-                                            "histogram maximum) is fitted, independent of "
+                                            "rising edge) is fitted, independent of "
                                             "'Lifetime fit' and the FLID.")
         f.add_choice("mode", "Fit start", model.FIT_MODES, "fraction",
                      tooltip="How the start of the lifetime trace's fit window is chosen, "
-                             "on the summed histogram of the fitted time bins."
+                             "on the summed histogram of the fitted time bins (its rise is "
+                             "the zero of every bin).\n" + _FIT_START_TOOLTIP
                              + _FIT_START_IRF_TOOLTIP)
         f.add_float("fraction", "Edge fraction", 0.95, maximum=1.0, step=0.05, decimals=2,
                     tooltip="Window starts after the maximum, where the decay has fallen "
@@ -801,15 +812,15 @@ class PTUTab(BaseTab):
         f.add_float("smoothing", "Edge smoothing", 2.0, maximum=50, step=0.5, decimals=1,
                     tooltip="Smoothing applied to the histogram before locating the start."
                             + _EDGE_IRF_TOOLTIP)
-        f.add_float("start", "Start", 0.0, minimum=-1000, maximum=1000, step=0.5,
-                    decimals=2, suffix=" ns", tooltip="Window start, relative to the "
-                                                      "histogram maximum.")
+        f.add_float("start", "Start", 1.0, minimum=-1000, maximum=1000, step=0.5,
+                    decimals=2, suffix=" ns", tooltip="Window start in ns after the rising "
+                                                      "edge (half height of the rise).")
         f.add_optional_float("end", "End", None, maximum=1000, step=1, decimals=2,
                              suffix=" ns", auto_text="end of histogram",
-                             tooltip="Window end, relative to the histogram maximum.")
+                             tooltip="Window end in ns after the rising edge.")
         f.add_bool("prerise", "Before the rise", False, text="also fit these bins",
                    tooltip=_PRERISE_TOOLTIP + "\nNot used with the IRF.")
-        f.add_float("prerise_gap", "Gap before maximum", 2.0, maximum=1000, step=0.5,
+        f.add_float("prerise_gap", "Gap before rise", 2.0, maximum=1000, step=0.5,
                     decimals=2, suffix=" ns", tooltip=_PRERISE_GAP_TOOLTIP)
         f.add_bool("exclude_seam", "Seam bins", True, text="leave out (auto-detected)",
                    tooltip=_SEAM_TOOLTIP)
@@ -872,10 +883,11 @@ class PTUTab(BaseTab):
                            "exponential). Negligible for τ below about T/7.")
 
         f.add_heading("Fit window", tooltip="Which part of every decay (ns after the "
-                                            "histogram maximum) is fitted or averaged.")
+                                            "rising edge) is fitted or averaged.")
         f.add_choice("mode", "Fit start", model.FIT_MODES, "fraction",
                      tooltip="How the start of the FLID's fit window is chosen, on the "
-                             "summed histogram of all mapped time bins."
+                             "summed histogram of all mapped time bins (its rise is the "
+                             "zero of every bin).\n" + _FIT_START_TOOLTIP
                              + _FIT_START_IRF_TOOLTIP)
         f.add_float("fraction", "Edge fraction", 0.95, maximum=1.0, step=0.05, decimals=2,
                     tooltip="Window starts after the maximum, where the decay has fallen "
@@ -883,16 +895,16 @@ class PTUTab(BaseTab):
         f.add_float("smoothing", "Edge smoothing", 2.0, maximum=50, step=0.5, decimals=1,
                     tooltip="Smoothing applied to the histogram before locating the "
                             "start (not the map smoothing)." + _EDGE_IRF_TOOLTIP)
-        f.add_float("start", "Start", 0.0, minimum=-1000, maximum=1000, step=0.5,
-                    decimals=2, suffix=" ns", tooltip="Window start, relative to the "
-                                                      "histogram maximum.")
+        f.add_float("start", "Start", 1.0, minimum=-1000, maximum=1000, step=0.5,
+                    decimals=2, suffix=" ns", tooltip="Window start in ns after the rising "
+                                                      "edge (half height of the rise).")
         f.add_optional_float("end", "End", None, maximum=1000, step=1, decimals=2,
                              suffix=" ns", auto_text="end of histogram",
-                             tooltip="Window end, relative to the histogram maximum.")
+                             tooltip="Window end in ns after the rising edge.")
         f.add_bool("prerise", "Before the rise", False, text="also fit these bins",
                    tooltip=_PRERISE_TOOLTIP + "\nOnly for 'Fit' (not the mean arrival "
                                               "time) and not used with the IRF.")
-        f.add_float("prerise_gap", "Gap before maximum", 2.0, maximum=1000, step=0.5,
+        f.add_float("prerise_gap", "Gap before rise", 2.0, maximum=1000, step=0.5,
                     decimals=2, suffix=" ns", tooltip=_PRERISE_GAP_TOOLTIP)
         f.add_bool("exclude_seam", "Seam bins", True, text="leave out (auto-detected)",
                    tooltip=_SEAM_TOOLTIP)
@@ -1134,7 +1146,7 @@ class PTUTab(BaseTab):
     def _update_fit_fields(self) -> None:
         mode = self.fit_form.value("mode")
         self.fit_form.set_row_visible("fraction", mode == "fraction")
-        self.fit_form.set_row_visible("smoothing", mode in ("fraction", "inflection"))
+        self.fit_form.set_row_visible("smoothing", mode == "fraction")
         self.fit_form.set_row_visible("start", mode == "manual")
         self.fit_form.set_row_visible("end", mode == "manual")
         self.fit_form.set_row_visible("prerise_gap", bool(self.fit_form.value("prerise")))
@@ -1144,7 +1156,7 @@ class PTUTab(BaseTab):
         f = self.lt_form
         mode = f.value("mode")
         f.set_row_visible("fraction", mode == "fraction")
-        f.set_row_visible("smoothing", mode in ("fraction", "inflection"))
+        f.set_row_visible("smoothing", mode == "fraction")
         f.set_row_visible("start", mode == "manual")
         f.set_row_visible("end", mode == "manual")
         f.set_row_visible("prerise_gap", bool(f.value("prerise")))
@@ -1182,7 +1194,7 @@ class PTUTab(BaseTab):
         f.set_row_visible("truncation_correction", method != "fit")
         mode = f.value("mode")
         f.set_row_visible("fraction", mode == "fraction")
-        f.set_row_visible("smoothing", mode in ("fraction", "inflection"))
+        f.set_row_visible("smoothing", mode == "fraction")
         f.set_row_visible("start", mode == "manual")
         f.set_row_visible("end", mode == "manual")
         f.set_row_visible("prerise", method != "mean_arrival")
@@ -2180,7 +2192,7 @@ class PTUTab(BaseTab):
             ax.semilogy(x, np.where(y > 0, y, np.nan), ".", color="0.3", markersize=3,
                         label="Histogram")
             ax.set_title(label + self._shift_note())
-            ax.set_xlabel("Time after histogram maximum (ns)")
+            ax.set_xlabel("Time after the rising edge (ns)")
         else:
             ax, ax_res = panel.figure.subplots(2, 1, sharex=True, height_ratios=[3, 1])
             self._hist_ax = ax
@@ -2195,7 +2207,7 @@ class PTUTab(BaseTab):
                 ax.set_ylim(positive.min() * 0.5, positive.max() * 2.0)
             ax_res.axhline(0.0, color="k", linewidth=0.8)
             ax_res.set_ylabel("Residuals (σ)")
-            ax_res.set_xlabel("Time after histogram maximum (ns)")
+            ax_res.set_xlabel("Time after the rising edge (ns)")
             ax_res.grid(True, alpha=0.3)
             if multi:
                 ax.set_title("Lifetime fits per ROI")
@@ -2218,6 +2230,8 @@ class PTUTab(BaseTab):
                                 xytext=(0, 4), textcoords="offset points", ha="center",
                                 va="bottom", fontsize="small",
                                 color=_VERDICT_COLOURS[comparison.colour])
+        # The zero of every fit: the half-height point of the rise.
+        ax.axvline(0.0, color="0.4", linestyle=":", linewidth=0.8, label="Rising edge (0 ns)")
         ax.set_ylabel("Counts")
         ax.grid(True, alpha=0.3)
         ax.legend(loc="upper right", fontsize="small")

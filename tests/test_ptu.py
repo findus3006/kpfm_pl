@@ -1120,37 +1120,141 @@ def _periodic_ptu(taus, amps, *, background=0.0, rows=1, period_ns=100.0, res_ns
     return p
 
 
+def _irf_decay_ptu(peak_counts, seed, *, tau=120.0, edge_ns=10.0, jitter=0.25,
+                   period_ns=100.0, res_ns=0.1, fast=None):
+    """One time bin holding a Poisson-noisy periodic decay excited at ``edge_ns``.
+
+    The excitation is a Gaussian IRF of width ``jitter`` (ns); ``fast`` adds a
+    ``(amplitude fraction, tau)`` component. Returns ``(PTU, expected counts)``.
+    """
+    from scipy.special import erf
+    n = int(round(period_ns / res_ns))
+    centre = (np.arange(n) + 0.5) * res_ns - edge_ns
+    comps = [(1.0, tau)] + ([fast] if fast else [])
+    y = np.zeros(n)
+    for amp, t_c in comps:
+        for k in range(30):
+            s = centre + k * period_ns
+            y += amp * 0.5 * np.exp(-s / t_c + jitter ** 2 / (2 * t_c ** 2)) * (
+                1 + erf((s - jitter ** 2 / t_c) / (np.sqrt(2) * jitter)))
+    y *= peak_counts / y.max()
+    counts = np.random.default_rng(seed).poisson(y).astype(float)
+    p = _synthetic_ptu(np.concatenate([counts, [0.0]])[None, :], bintime=1.0,
+                       acquisition_time=1.0)
+    p.resolution, p.rep_time = res_ns * 1e-9, period_ns * 1e-9
+    p.lt_time = np.arange(n + 1) * res_ns * 1e-9
+    p.lifetime_shift_ns, p.lifetime_seam_bin = 0.0, None
+    return p, y
+
+
+def test_fit_lifetime_time_zero_is_the_rise_not_the_noisy_maximum():
+    # Slow decay, few counts: the highest bin wanders through the flat top,
+    # the rise (the excitation at 10 ns) does not.
+    zeros, maxima, amps = [], [], []
+    for seed in range(6):
+        p, _ = _irf_decay_ptu(80, seed)
+        hist = p.lifetime_histogram(p._matrix, bintime=1.0)
+        fit = p.fit_lifetime(hist, n_exp=1, mode="manual", start=1.0)
+        assert fit["zero_from"] == "rise"
+        zeros.append(fit["zero_ns"])
+        maxima.append(float(hist.x[np.argmax(hist.y)]) * 1e9)
+        amps.append(fit["A_fit"][0])
+        # shifted axis: 0 at the rise, the fit starts 1 ns after it
+        t = np.asarray(fit["shifted_histogram_x"])
+        np.testing.assert_allclose(t, hist.x * 1e9 - fit["zero_ns"])
+        assert fit["left_bound_ns"] == pytest.approx(1.0, abs=0.1)
+        np.testing.assert_allclose(p.time_after_rise(hist), t)
+    # bin starts: the rise at 10 ns is at 9.95 ns on the axis of bin starts
+    np.testing.assert_allclose(zeros, 9.95, atol=0.15)
+    assert np.ptp(maxima) > 3 * np.ptp(zeros)
+    # the amplitude is the decay at the excitation, the same in every histogram
+    assert np.std(amps) / np.mean(amps) < 0.05
+
+
+def test_fit_lifetime_fast_amplitude_refers_to_the_excitation():
+    # A 2 ns component of 2/3 of the amplitude: at the rise, not at the maximum.
+    p, _ = _irf_decay_ptu(20000, 1, tau=30.0, fast=(2.0, 2.0), jitter=0.1)
+    hist = p.lifetime_histogram(p._matrix, bintime=1.0)
+    fit = p.fit_lifetime(hist, n_exp=2, mode="manual", start=1.0, decay_correction=False)
+    order = np.argsort(fit["tau"])
+    np.testing.assert_allclose(np.asarray(fit["tau"])[order], [2.0, 30.0], rtol=0.05)
+    f_fast = np.asarray(fit["A"])[order][0] / np.sum(fit["A"])
+    assert f_fast == pytest.approx(2.0 / 3.0, abs=0.03)
+
+
+def test_fit_lifetime_without_a_rise_uses_the_maximum_and_warns():
+    p, _ = _irf_decay_ptu(80, 0)
+    hist = p.lifetime_histogram(p._matrix, bintime=1.0)
+    # dark counts only: Poisson noise around 50 counts per bin, no decay
+    noise = np.random.default_rng(5).poisson(50.0, hist.y.size).astype(float)
+    flat = Signal(hist.x, noise, units=dict(hist.units), meta=dict(hist.meta))
+    with pytest.warns(RuntimeWarning, match="no rising edge"):
+        fit = p.fit_lifetime(flat, n_exp=1, mode="manual", start=0.0)
+    top = float(hist.x[np.argmax(noise)]) * 1e9
+    assert fit["zero_from"] == "maximum" and fit["zero_ns"] == pytest.approx(top)
+
+
+def test_rise_that_wraps_around_the_window_end_is_folded_back():
+    # Rise 0.3 ns before the window end, the top just after the wrap.
+    p, _ = _irf_decay_ptu(5000, 2, tau=20.0, edge_ns=99.7, jitter=0.15)
+    hist = p.lifetime_histogram(p._matrix, bintime=1.0)
+    fit = p.fit_lifetime(hist, n_exp=1, mode="manual", start=1.0)
+    t = np.asarray(fit["shifted_histogram_x"])
+    assert -0.5 < fit["zero_ns"] < 0.0          # just before the window start
+    # the bins after the rise at the window end belong just after t = 0
+    assert np.all(t[:-1] < 100.0) and np.all(np.abs(t[-4:-1]) < 0.5)
+    assert fit["tau"][0] == pytest.approx(20.0, rel=0.05)
+
+
+def test_component_decayed_before_the_window_is_flagged():
+    from kpfm_pl.ptu import _decayed_before_window
+    [warning] = _decayed_before_window([0.1, 50.0], 1.0)
+    assert warning.startswith("Component 1 (τ = 0.1 ns)") and "not determined" in warning
+    assert _decayed_before_window([2.0, 50.0], 1.0) == []      # 61 % left at 1 ns
+    assert _decayed_before_window([0.1], 0.0) == []            # window starts at the rise
+    assert _decayed_before_window(None, 1.0) == []
+
+
 def test_fit_lifetime_prerise_fits_the_previous_pulse_tail():
     p = _periodic_ptu([4.0, 30.0], [1000.0, 200.0])
     hist = p.lifetime_histogram(p._matrix, bintime=1.0)
     plain = p.fit_lifetime(hist, n_exp=2, mode="manual", start=0.0)
+    # t = 0 at the half height of the (here one-bin, infinitely sharp) rise:
+    # between the last bin before the step and the first after it
+    zero = plain["zero_ns"]
+    assert plain["zero_from"] == "rise" and 9.9 < zero <= 10.0
     assert plain["prerise"] is False and plain["prerise_points"] == 0
     assert len(plain["t_fit"]) == 900          # tail without the never-filled last bin
     assert plain["seam_points"] == 1 and plain["seam_ns"] is None
-    np.testing.assert_allclose(plain["excluded_ns"], [90.0])
+    np.testing.assert_allclose(plain["excluded_ns"], [100.0 - zero])
     kept = p.fit_lifetime(hist, n_exp=2, mode="manual", start=0.0, exclude_seam=False)
     assert len(kept["t_fit"]) == 901 and kept["seam_points"] == 0   # fitted like any bin
     assert kept["excluded_ns"].size == 0 and kept["exclude_seam"] is False
     np.testing.assert_array_equal(plain["t_model"], plain["t_fit"])
 
     fit = p.fit_lifetime(hist, n_exp=2, mode="manual", start=0.0, prerise=True)
-    # 80 bins lie more than 2 ns before the maximum at 10 ns; the last bin is left out
+    # 80 bins lie more than 2 ns before the rise at 10 ns; the last bin is left out
     assert fit["prerise"] is True and fit["prerise_points"] == 80
     assert fit["prerise_gap_ns"] == 2.0 and len(fit["t_fit"]) == 80 + 900
-    assert fit["t_fit"][0] == pytest.approx(-10.0) and fit["left_bound_ns"] == 0.0
+    assert fit["t_fit"][0] == pytest.approx(-zero)
+    assert fit["left_bound_ns"] == pytest.approx(10.0 - zero)
     # those bins are fitted at their time since the previous pulse
     np.testing.assert_allclose(fit["t_model"][:80], fit["t_fit"][:80] + 100.0)
     np.testing.assert_allclose(fit["t_model"][80:], fit["t_fit"][80:])
     order = np.argsort(fit["tau"])
     np.testing.assert_allclose(np.asarray(fit["tau"])[order], [4.0, 30.0], rtol=1e-4)
-    np.testing.assert_allclose(np.asarray(fit["A"])[order], [1000.0, 200.0], rtol=1e-3)
+    # the amplitudes refer to t = 0, the rise (here slightly before the step)
+    np.testing.assert_allclose(np.asarray(fit["A"])[order],
+                               np.array([1000.0, 200.0]) * np.exp((10.0 - zero)
+                                                                  / np.array([4.0, 30.0])),
+                               rtol=1e-3)
     assert len(fit["curve"]) == len(fit["t_fit"]) == len(fit["quality"]["weighted_residuals"])
     assert fit["quality"]["n_params"] == 4 and fit["fit_background"] is False
 
     wide = p.fit_lifetime(hist, n_exp=2, mode="manual", start=0.0, prerise=True,
                           prerise_gap=5.0)
     assert wide["prerise_points"] == 50
-    with pytest.raises(ValueError, match="before the histogram maximum"):
+    with pytest.raises(ValueError, match="before the rising edge"):
         p.fit_lifetime(hist, n_exp=2, mode="manual", start=0.0, prerise=True,
                        prerise_gap=20.0)
     with pytest.raises(ValueError, match="gap"):
@@ -1216,7 +1320,7 @@ def test_lifetime_trace_prerise_and_background_rate():
     np.testing.assert_allclose(grouped.y, 20.0, rtol=5e-3)
     with pytest.raises(ValueError, match="background_rate"):
         p.lifetime_trace(background_rate=-1.0, **common)
-    with pytest.raises(ValueError, match="before the histogram maximum"):
+    with pytest.raises(ValueError, match="before the rising edge"):
         p.lifetime_trace(prerise=True, prerise_gap=50.0, **common)
     image = p.flid(prerise=True, background_rate=200.0, lifetime_range=(0.0, 40.0), **common)
     assert image.meta["prerise"] is True and image.meta["background_rate"] == 200.0

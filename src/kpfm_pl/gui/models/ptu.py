@@ -27,7 +27,7 @@ import numpy as np
 from ...core import Signal
 from ...fitting import MLEFallbackWarning
 from ...ptu import cut_ptu
-from ...utils import TriggerPoint, trigger_points
+from ...utils import TriggerPoint, decay_zero, trigger_points
 from ..export import ExportPayload, build_metadata, describe_meta
 from .files import LoadedFile
 
@@ -109,8 +109,8 @@ __all__ = [
 #: Histogram sources selectable for the lifetime fit; "roi" also needs ``FitParams.roi``.
 HISTOGRAM_SOURCES = (("all", "Whole time trace"), ("on", "On state"), ("off", "Off state"))
 ROI_SOURCES = (("rois", "All ROIs combined"), ("each", "Each ROI separately"))
-FIT_MODES = (("fraction", "Falling edge (fraction)"), ("inflection", "Inflection point"),
-             ("manual", "Manual (start/end)"))
+FIT_MODES = (("fraction", "Falling edge (fraction)"),
+             ("manual", "Manual (start/end after the rise)"))
 WEIGHTINGS = (("mle", "Poisson MLE (maximum likelihood)"),
               ("poisson", "Poisson least squares (1/√counts)"),
               ("none", "None (plain least squares)"))
@@ -168,9 +168,11 @@ class FitParams:
     0-based index ``roi``), ``"rois"`` (all ROIs combined) or ``"each"`` (one
     fit per ROI, see :func:`compute_roi_fits`).
 
-    ``prerise`` also fits the bins that lie more than ``prerise_gap`` ns
-    before the histogram maximum (tail fits only; they hold the tail of the
-    previous laser pulse). ``exclude_seam`` leaves out the lifetime bins that
+    The time axis has its zero at the rising edge of the histogram
+    (``PTU.time_after_rise``); ``start``/``end`` (manual mode) are measured
+    from there. ``prerise`` also fits the bins that lie more than
+    ``prerise_gap`` ns before the rising edge (tail fits only; they hold the
+    tail of the previous laser pulse). ``exclude_seam`` leaves out the lifetime bins that
     are not fully inside one laser period (``PTU.seam_bins``).
     """
 
@@ -179,7 +181,7 @@ class FitParams:
     mode: str = "fraction"
     fraction: float = 0.95
     smoothing: float = 2.0
-    start: float = 0.0
+    start: float = 1.0
     end: float | None = None
     roi: int = 0
     prerise: bool = False
@@ -235,7 +237,8 @@ class FitOptions:
     ``None`` means automatic: ``MultiExpFit``'s own initial guess and its
     default bounds (``tau > 0``, ``A >= 0``, no upper limit). Lifetimes are in
     ns. Amplitudes are fractions of the histogram peak, so the same numbers
-    work for raw-count fits and for the normalised per-bin fits. Entries
+    work for raw-count fits and for the normalised per-bin fits. They refer
+    to the rising edge (``t = 0``), so a fast component can exceed 1. Entries
     beyond the fit's ``n_exp`` are ignored.
 
     ``weighting`` selects the fit statistic of the lifetime fit (Poisson
@@ -248,12 +251,6 @@ class FitOptions:
     is the residual size where a robust loss starts to down-weight outliers:
     in Poisson standard deviations, or as a fraction of the peak without
     weighting.
-
-    ``constrain_sum_A`` enforces ``sum(A) <= 1``. It is only applied to
-    normalised fits (``amplitude_scale == 1``), where the amplitudes are
-    fractions of the peak: the per-bin lifetime-trace/FLID fits. The lifetime
-    fit works on raw counts and ignores it, because there the amplitudes are
-    counts, not fractions.
 
     ``mean_lifetime`` (``"intensity"`` or ``"amplitude"``) selects the mean
     lifetime of the fit table and title, the lifetime trace and the FLID
@@ -279,7 +276,6 @@ class FitOptions:
     bin_weighting: str = "poisson"
     loss: str = "linear"
     f_scale: float = 1.0
-    constrain_sum_A: bool = False
     mean_lifetime: str = "intensity"
     decay_correction: bool = True
     bic_threshold: float = BIC_THRESHOLD
@@ -325,8 +321,6 @@ class FitOptions:
                                     ("A", self.amp_guess, self.amp_min, self.amp_max)):
             for i in range(MAX_COMPONENTS):
                 g, a, b = guess[i], lo[i], hi[i]
-                if name == "A" and b is None and self.constrain_sum_A:
-                    b = 1.0  # effective upper bound of the sum(A) constraint
                 if a is not None and b is not None and a >= b:
                     raise ValueError(f"{name}{i + 1}: the minimum must be smaller than "
                                      "the maximum.")
@@ -354,14 +348,9 @@ class FitOptions:
         options reproduce the plain backend call. ``amplitude_scale`` is the
         histogram peak in the units of the fitted data (1 for normalised fits).
         ``per_bin`` selects :attr:`bin_weighting` instead of :attr:`weighting`.
-
-        ``constrain_sum_A`` only enters the kwargs when ``amplitude_scale`` is
-        1: on raw counts the amplitudes are not fractions of the peak, so the
-        constraint would cap them at 1 count and ruin the fit.
         """
         n = int(n_exp)
         scale = float(amplitude_scale)
-        constrained = bool(self.constrain_sum_A) and scale == 1.0
 
         def scaled(values, factor, default):
             return [default if v is None else float(v) * factor for v in values[:n]]
@@ -370,8 +359,7 @@ class FitOptions:
         if any(v is not None for v in (*self.amp_min[:n], *self.amp_max[:n],
                                        *self.tau_min[:n], *self.tau_max[:n])):
             lower = scaled(self.amp_min, scale, 0.0) + scaled(self.tau_min, 1.0, 1e-10)
-            upper = scaled(self.amp_max, scale,
-                           1.0 if constrained else np.inf) + scaled(self.tau_max, 1.0, np.inf)
+            upper = scaled(self.amp_max, scale, np.inf) + scaled(self.tau_max, 1.0, np.inf)
             kwargs["bounds"] = (np.array(lower), np.array(upper))
         if any(v is not None for v in (*self.amp_guess[:n], *self.tau_guess[:n])):
             # NaN entries are filled with MultiExpFit's automatic guess.
@@ -386,8 +374,6 @@ class FitOptions:
             kwargs["loss"] = self.loss
             kwargs["f_scale"] = float(self.f_scale) * (1.0 if weighting == "poisson"
                                                        else scale)
-        if constrained:
-            kwargs["constrain_sum_A"] = True
         if self.mean_lifetime != "intensity":
             kwargs["mean_lifetime"] = self.mean_lifetime
         if not self.decay_correction:
@@ -434,7 +420,7 @@ class LifetimeTraceParams:
     mode: str = "fraction"
     fraction: float = 0.95
     smoothing: float = 2.0
-    start: float = 0.0
+    start: float = 1.0
     end: float | None = None
     prerise: bool = False
     prerise_gap: float = 2.0
@@ -917,15 +903,27 @@ def preview_histogram(handle: LoadedFile, params: TraceParams, fit: FitParams,
                       rois: Sequence[dict[str, float]] = ()) -> Signal:
     """Histogram shown before fitting: ``fit.source`` if possible, else the whole trace.
 
-    ``"each"`` previews all ROIs combined.
+    ``"each"`` previews all ROIs combined. ``meta`` gains the time axis after
+    the rising edge that the lifetime fit will use (``"time_after_rise_ns"``,
+    see :func:`shifted_histogram_x`) and the position of the rise
+    (``"rise_ns"``).
     """
     source = "rois" if fit.source == "each" else fit.source
-    try:
-        return compute_histogram(handle, params, dataclasses.replace(fit, source=source),
-                                 states, rois)
-    except ValueError:
-        return compute_histogram(handle, params, dataclasses.replace(fit, source="all"),
-                                 states, rois)
+    with handle.lock:
+        try:
+            hist = compute_histogram(handle, params,
+                                     dataclasses.replace(fit, source=source), states, rois)
+        except ValueError:
+            hist = compute_histogram(handle, params,
+                                     dataclasses.replace(fit, source="all"), states, rois)
+        with warnings.catch_warnings():
+            # The lifetime fit reports a missing rise; the preview stays quiet.
+            warnings.simplefilter("ignore", RuntimeWarning)
+            t_ns = np.asarray(handle.reader.time_after_rise(hist), dtype=float)
+    x_ns = np.asarray(hist.x, dtype=float) * 1e9
+    hist.meta["time_after_rise_ns"] = t_ns
+    hist.meta["rise_ns"] = float(np.median(x_ns - t_ns)) if t_ns.size else float("nan")
+    return hist
 
 
 def load_irf(path: str | Path, options: dict[str, Any] | None = None) -> LoadedFile:
@@ -1089,8 +1087,7 @@ def trigger_rois(triggers: Sequence[tuple[int, float]], first: int, last: int, *
 
 # --------------------------------------------------------- per-bin fit cache
 #: Fit-window settings each start mode actually uses (the others are ignored).
-_MODE_FIELDS = {"fraction": ("fraction", "smoothing"), "inflection": ("smoothing",),
-                "manual": ("start", "end")}
+_MODE_FIELDS = {"fraction": ("fraction", "smoothing"), "manual": ("start", "end")}
 
 
 def _freeze(value: Any) -> Any:
@@ -1387,7 +1384,7 @@ def bin_fit_differences(lt: LifetimeTraceParams, flid: Any,
     names = {"bintime": "bin time", "n_exp": "exponentials", "bins": "lifetime binning",
              "mode": "fit start", "fraction": "edge fraction", "smoothing": "edge smoothing",
              "start": "window start", "end": "window end", "prerise": "before the rise",
-             "prerise_gap": "gap before maximum", "exclude_seam": "seam bins",
+             "prerise_gap": "gap before the rise", "exclude_seam": "seam bins",
              "min_counts": "photons per bin", "coverage": "coverage",
              "auto_bintime": "automatic bin time"}
     differ = []
@@ -1535,6 +1532,10 @@ def fit_summary(fit: dict[str, Any]) -> dict[str, Any]:
         summary["bic"] = float(quality["bic"])
     summary["r_squared"] = float(quality.get("r_squared", np.nan))
     summary["success"] = bool(fit.get("success", False))
+    if fit.get("zero_ns") is not None:
+        where = ("rising edge" if fit.get("zero_from", "rise") == "rise"
+                 else "histogram maximum (no rise found)")
+        summary["zero"] = f"{where} at {float(fit['zero_ns']):.3f} ns"
     summary["fit_start_ns"] = float(fit.get("left_bound_ns", np.nan))
     summary["fit_end_ns"] = float(np.max(fit["t_fit"])) if len(fit.get("t_fit", [])) else np.nan
     summary["fit_points"] = int(len(fit.get("t_fit", [])))
@@ -1832,7 +1833,8 @@ def _fit_parameters(result: FitResult) -> dict[str, Any]:
     return params
 
 
-_SHIFT_NOTE = "Histogram time axis is shifted so the histogram maximum is at 0 ns."
+_SHIFT_NOTE = ("Histogram time axis: time after the rising edge (half height of the rise, "
+               "0 ns).")
 _FIT_NOTE = f"{_SHIFT_NOTE} Weighted residuals: (counts - fit) / sqrt(max(counts, 1))."
 
 
@@ -1865,10 +1867,22 @@ def bin_runs(times: Sequence[float], step: float) -> list[tuple[float, float]]:
 
 
 def shifted_histogram_x(histogram: Signal) -> np.ndarray:
-    """Histogram time axis in ns with the histogram maximum at 0 ns."""
+    """Histogram time axis in ns after the rising edge (0 ns at half height of the rise).
+
+    Histograms from :func:`preview_histogram` carry the axis of the lifetime
+    fit (``PTU.time_after_rise``) in ``meta["time_after_rise_ns"]``; for any
+    other histogram the rise is found by ``utils.decay_zero`` (its maximum if
+    there is none).
+    """
     y = np.asarray(histogram.y, dtype=float)
     x = np.asarray(histogram.x, dtype=float)
-    return (x - x[int(np.argmax(y))]) * 1e9 if y.size else x
+    if not y.size:
+        return x
+    axis = histogram.meta.get("time_after_rise_ns")
+    if axis is not None and np.size(axis) == y.size:
+        return np.asarray(axis, dtype=float)
+    zero, _ = decay_zero(x, y)
+    return (x - zero) * 1e9
 
 
 def histogram_payload(histogram: Signal, source: str, params: TraceParams,
@@ -1882,7 +1896,9 @@ def histogram_payload(histogram: Signal, source: str, params: TraceParams,
         parameters["rois"] = [dict(r) for r in rois]
     meta = build_metadata(
         "PTU lifetime histogram", sources=[source], parameters=parameters,
-        results={"histogram": describe_meta(histogram.meta)}, note=_SHIFT_NOTE,
+        results={"histogram": describe_meta({k: v for k, v in histogram.meta.items()
+                                             if k != "time_after_rise_ns"})},
+        note=_SHIFT_NOTE,
     )
     return ExportPayload(meta, [data],
                          default_name=f"{_histogram_name(histogram, source)}_lifetime")

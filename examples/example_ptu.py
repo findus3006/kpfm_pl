@@ -43,15 +43,16 @@ threshold_result = ptu.threshold(on=0.7)
 on_histogram = threshold_result["on"]
 off_histogram = threshold_result["off"]
 
-# Fit the lifetime on the selected ROI
-fit_result = ptu.fit_lifetime(on_histogram, n_exp=2, mode="manual", start=0.1, end=70.0)
+# Fit the lifetime on the selected ROI: the window runs from 1 ns to 70 ns
+# after the rising edge (t = 0, the excitation; the amplitudes refer to it)
+fit_result = ptu.fit_lifetime(on_histogram, n_exp=2, mode="manual", start=1.0, end=70.0)
 
 # Plot the result
 fig, ax = plt.subplots(figsize=(16,9))
 ax.plot(fit_result["shifted_histogram_x"], on_histogram.y, 'bo', label='Data', markersize=4, alpha=0.6)
 ax.plot(fit_result["t_fit"], fit_result["curve"], 'r-', linewidth=2, label=fit_result["label"])
 ax.set_ylabel("Counts")
-ax.set_xlabel("Time (ns)")
+ax.set_xlabel("Time after the rising edge (ns)")
 ax.set_title("On state lifetime and fit")
 ax.grid(True)
 ax.legend()

@@ -228,18 +228,18 @@ def test_advanced_fit_settings_dialog_round_trip(window, qtbot, tab):
     options.tau_min[0], options.tau_max[0] = 2.0, 2.5
     options.weighting = "poisson"
     options.bin_weighting = "mle"
-    options.constrain_sum_A = True
     dialog = FitOptionsDialog(options)
     qtbot.addWidget(dialog)
     assert dialog.form.value("weighting") == "poisson"
     assert dialog.form.value("bin_weighting") == "mle"
     back = dialog.options()
     assert back.tau_min[0] == 2.0 and back.tau_max[0] == 2.5 and back.tau_min[1] is None
-    assert back.weighting == "poisson" and back.bin_weighting == "mle" and back.constrain_sum_A
+    assert back.weighting == "poisson" and back.bin_weighting == "mle"
     summary = describe_options(back)
     assert "lifetime fit: Poisson least squares" in summary and "trace/FLID: Poisson MLE" in summary
     assert describe_options(model.FitOptions()) == "defaults"
-    assert "sum(A)" in describe_options(back)
+    assert "sum(A)" not in describe_options(back)
+    assert "constrain_sum_A" not in dialog.form.values()
     # fractions are entered in percent and come back as fractions
     tuned = model.FitOptions(bic_threshold=6.0, min_fraction=0.02, merge_rel=0.05,
                              weighting="mle", mean_lifetime="amplitude",
@@ -347,7 +347,8 @@ def test_fit_table_and_title_show_tau_int_with_error(window, qtbot, tab):
     # the second table holds no per-component values and no error rows
     rows = [tab.fit_table.item(r, 0).text() for r in range(tab.fit_table.rowCount())]
     assert not any(r.startswith(("τ", "A1", "I1")) or "err" in r for r in rows)
-    assert {"Offset", "χ²ᵣ (Poisson)", "BIC", "Fit start (ns)"} <= set(rows)
+    assert {"Offset", "χ²ᵣ (Poisson)", "BIC", "Fit start (ns after the rise)",
+            "Time zero (lifetime axis)"} <= set(rows)
     assert "normalize" not in tab.fit_form.fields
 
     # amplitude-weighted mean, no incomplete-decay correction

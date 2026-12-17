@@ -41,20 +41,52 @@ instrument response has (nearly) died away [1, 7]:
 y(t) = Σᵢ Aᵢ exp(−t/τᵢ) + C          (one to four components)
 ```
 
-`t = 0` is placed at the histogram maximum, so the fitted `Aᵢ` are the
-amplitudes of the decay extrapolated to the maximum, not to the excitation
-time.
+**Time zero.** `t = 0` is the **rising edge** of the histogram: the point
+where the rise reaches half of its height, between the level before the rise
+and the top after it. This is the centre of the instrument response, i.e.
+the moment of excitation. The fitted `Aᵢ` are therefore the decay at the
+excitation: they say how much of each component the laser pulse produced.
+The tail fit extrapolates the exponentials from the window start back to
+`t = 0`.
 
-**Fit window.** The window starts after the maximum so that the rising edge
+The rise is found the same way as for the detector alignment: it is located
+on a histogram smoothed over 1 ns, and the half-height crossing is
+interpolated on a 200 ps smoothing. It is stable to a few tens of ps even
+with few photons. In a power series of a quantum dot (60 s per power, down to
+76 counts in the highest bin) it stayed within 9.49–9.61 ns at every power.
+
+Why not the maximum? Until version 1.24 `t = 0` was the highest bin.
+That bin lies some time `Δ` after the excitation, and every amplitude was
+reported as `Aᵢ exp(−Δ/τᵢ)`: what is left of the component after `Δ`. Fast
+components are reduced far more than slow ones. `Δ` also depends on the
+histogram: for a slow decay the top is flat, and with few counts the
+noise decides which bin is the highest. In the power series above, `Δ`
+ranged from 0.4 ns (high power) to 5.2 ns (lowest power). A 1.1 ns component
+then appears 4.4 times too weak, and the curves of the lowest powers look
+shifted by several ns when plotted together. With the rising edge as zero,
+the amplitudes of different histograms refer to the same moment and can be
+compared.
+
+The half-height point is the excitation time for components much longer than
+the IRF. For a component only a little longer than the IRF the measured
+rise moves slightly later, by up to about the IRF width, which changes its
+amplitude by `exp(δ/τ)` (about 10 % for δ = 0.2 ns and τ = 2 ns). The IRF
+reconvolution has no such limit: it fits the position of the IRF itself.
+
+**Fit window.** The window starts after the rise so that the rising edge
 and the IRF-shaped top are left out:
 
-- *Falling edge (fraction)*: where the smoothed decay has fallen to a given
-  fraction (default 95 %) of the maximum;
-- *Inflection point*: at the steepest point of the falling edge;
-- *Manual*: between a chosen start and end.
+- *Falling edge (fraction)* (default): where the smoothed decay has fallen to a
+  given fraction (default 95 %) of the maximum. This follows the shape of the
+  peak, so on a flat, noisy top it moves from one histogram to the next
+  (0.8–5.3 ns after the rise in the power series above).
+- *Manual*: between a chosen start and end, in ns after the rise (default
+  start 1 ns). One fixed start for every histogram keeps a series of fits
+  (ROIs, powers) comparable; choose it a little after the top of the rise.
 
 A later start removes more of the IRF influence on short components but also
-removes photons. A tail fit is reliable when every lifetime is much longer
+removes photons. For a fast component the extrapolation back to the rise
+grows with the start, and so does the error of its amplitude. A tail fit is reliable when every lifetime is much longer
 than the IRF width (roughly 5–10 times). For shorter lifetimes, or when the
 amplitudes themselves matter, use the IRF reconvolution
 ([irf_reconvolution.md](irf_reconvolution.md)).
@@ -84,7 +116,7 @@ the **per-pulse amplitudes** `A = A_fit · (1 − exp(−T/τ))` and computes al
 mean lifetimes and fractions from them; the fitted `A_fit` describe the drawn
 curve. The correction can be switched off (*Incomplete decay*). On
 `ptu_test1` (2 components, 6.9 and 31.9 ns) it lowers the long amplitude from
-109.3 to 105.0 counts and `τ_int` from 19.75 to 19.49 ns.
+110.6 to 106.2 counts and `τ_int` from 19.50 to 19.24 ns.
 
 ### The bins before the rise
 
@@ -94,7 +126,7 @@ suggests. They can be fitted as well, at the time `t + T` (*Before the rise:
 also fit these bins*). This extends the observed decay from the fit window
 to almost the whole period, which helps for decays that have not reached the
 background within one period, e.g. long-lived nanocrystals. A gap before the
-maximum (default 2 ns) keeps the rising edge itself out of the fit.
+rising edge (default 2 ns) keeps the rise itself out of the fit.
 
 ## 4. The background
 
@@ -211,18 +243,20 @@ From the per-pulse amplitudes `Aᵢ`:
 | `τ_int` | `Σ Aᵢτᵢ² / Σ Aᵢτᵢ` | intensity-weighted mean, equal to the mean photon arrival time; the usual "average lifetime" of FLIM and single-emitter work |
 | `τ_amp` | `Σ Aᵢτᵢ / Σ Aᵢ` | amplitude-weighted mean, proportional to the quantum yield in quenching and FRET analyses [1] |
 
-On `ptu_test1` (2 components) `τ_int` = 19.5 ns but `τ_amp` = 11.4 ns:
-choose the one that answers your question and say which. Because the tail
-fit puts `t = 0` at the maximum, the amplitudes refer to that time, which
-weights the short components slightly less than at the excitation time; the
-IRF reconvolution has no such dependence.
+On `ptu_test1` (2 components) `τ_int` = 19.2 ns but `τ_amp` = 11.3 ns:
+choose the one that answers your question and say which. The amplitudes
+refer to the rising edge, i.e. to the excitation (section 2). The amplitude
+fraction equals the share of the excited emitters only if all components
+emit with the same radiative rate. A biexciton, for example, has a higher
+radiative rate than the exciton, so its share of the population is smaller
+than its amplitude fraction.
 
 **Uncertainties.** The parameter errors come from the curvature of the fit
 (the covariance matrix), scaled by the reduced χ², so a poor fit also gets
 larger errors. Lifetimes and amplitudes of a multi-exponential fit are
 strongly correlated; the errors of `τ_int`, `τ_amp` and the fractions are
 propagated including these correlations. That is why `τ_int` is usually
-better defined than the individual `τᵢ`: on `ptu_test1` `τ_int` = 19.49 ±
+better defined than the individual `τᵢ`: on `ptu_test1` `τ_int` = 19.24 ±
 0.20 ns (1 %), while the two lifetimes are 6.92 ± 0.13 ns and 31.9 ± 0.7 ns
 (2 %).
 

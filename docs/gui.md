@@ -230,11 +230,31 @@ was opened with; later ROI changes do not alter it.
 *Histogram of* chooses the photons: the whole trace, the on or off state,
 one ROI, *All ROIs combined*, or *Each ROI separately* (one fit per ROI,
 overlaid in the ROI colours). Choose the number of exponentials and where the
-fit window starts: *Falling edge (fraction)* after the maximum where the decay
-has fallen to *Edge fraction* of it, *Inflection point* at the steepest point
-of the falling edge (both leave the rising edge out), or *Manual* (drag
-across the histogram plot to set start and end). Then *Fit lifetime*. The fit
-works on the raw counts. With *Settings → Auto-compute lifetime histogram*
+fit window starts:
+
+- *Falling edge (fraction)* (default): after the maximum, where the decay has
+  fallen to *Edge fraction* of it. This follows the shape of the peak, so
+  on a flat, noisy top (slow decays, few photons) it starts at a different
+  time in every histogram.
+- *Manual (start/end after the rise)*: *Start* and *End* in ns after the
+  rising edge (default start 1 ns, end = end of the histogram), or drag
+  across the histogram plot. One start for every histogram keeps a series
+  of fits comparable, e.g. *Each ROI separately* over a power series.
+
+Then *Fit lifetime*. The fit works on the raw counts.
+
+The time axis of the histogram plot starts at the **rising edge** (0 ns,
+dotted line): the half height of the rise, the moment of excitation. The
+fitted amplitudes refer to it, so they say how much of each component the
+laser pulse produced, and the decays of several ROIs line up at the rise.
+The table row *Time zero* gives the position of the rise on the lifetime
+axis; if a histogram has no rise (dark counts only), its maximum is used
+and the row says so. Until version 1.24 the zero was the highest bin. At low
+counts that bin lies anywhere on a flat top, so curves looked shifted by
+several ns and fast amplitudes came out too small. See
+[lifetime_fitting.md](lifetime_fitting.md#2-the-tail-fit). The log warns
+when a component has decayed before the fit window starts: its amplitude is
+then not determined by the data. With *Settings → Auto-compute lifetime histogram*
 off, *Update time trace* no longer computes the histogram shown before a fit;
 *Compute lifetime histogram* shows the histogram chosen under *Histogram of*
 (replacing a fit in the plot).
@@ -285,7 +305,7 @@ off, *Update time trace* no longer computes the histogram shown before a fit;
   the bins before the rising edge hold the tail of the previous laser pulse
   and are fitted at their time since that pulse, which extends the observed
   decay to the whole laser period. Meant for decays that have not reached the
-  background within one period. *Gap before maximum* (default 2 ns) keeps
+  background within one period. *Gap before rise* (default 2 ns) keeps
   the rising edge out. The plot hatches the region, the curve is drawn on
   both sides of the rise and the table adds *Bins before the rise*. Fits with
   and without these bins use different data, so their BIC is "not
@@ -342,11 +362,12 @@ lifetime fit, the lifetime trace and the FLIDs; the line *Advanced: …* in the
   result, the *Fit statistic* row and the plot title say "MLE did not
   converge" and the log warns; for the lifetime trace and the FLIDs the log
   gives the number of time bins concerned.
-- **Loss and constraint**: robust losses against outliers (e.g. afterpulsing
+- **Loss**: robust losses against outliers (e.g. afterpulsing
   spikes). They exist only for least squares: with *Poisson MLE* selected,
-  those fits use Poisson least squares and the log says so. *sum(A) ≤ 1*
-  caps the total amplitude at one peak; it only acts on the per-bin fits,
-  which are normalised (the lifetime fit's amplitudes are counts).
+  those fits use Poisson least squares and the log says so. (The *sum(A) ≤ 1*
+  constraint was removed in version 1.24: with the zero at the rise, the
+  amplitudes of a fast component may legitimately add up to more than the
+  measured peak.)
 - **Amplitudes and mean lifetime**: τ_int or τ_amp for the table, the title,
   the lifetime trace and the FLID maps. **Incomplete decay** (on by default)
   reports per-pulse amplitudes, corrected for the photons of earlier laser

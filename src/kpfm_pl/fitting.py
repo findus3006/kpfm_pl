@@ -1,7 +1,8 @@
 """Robust multi-exponential decay fitting.
 
-Wraps :func:`scipy.optimize.least_squares` with an analytic Jacobian and an
-optional ``sum(A) <= 1`` penalty (handy when fitting normalised histograms).
+Wraps :func:`scipy.optimize.least_squares` with an analytic Jacobian. The
+amplitudes ``A_i`` are the decay at ``t = 0`` (for lifetime histograms the
+rising edge, i.e. the excitation).
 
 The model is
 
@@ -133,8 +134,6 @@ class MultiExpFit:
         Passed through to :func:`scipy.optimize.least_squares` for robust losses.
     weights :
         Optional per-sample weights for the residuals.
-    constrain_sum_A :
-        When ``True`` add a penalty enforcing ``sum(A) <= 1``.
     statistic :
         ``"least_squares"`` (default) minimises the (weighted) squared
         residuals. ``"poisson_mle"`` maximises the Poisson likelihood of the
@@ -183,7 +182,6 @@ class MultiExpFit:
         loss: str = "linear",
         f_scale: float = 1.0,
         weights: np.ndarray | None = None,
-        constrain_sum_A: bool = False,
         statistic: str = "least_squares",
         count_scale: float = 1.0,
         period: float | None = None,
@@ -198,8 +196,6 @@ class MultiExpFit:
         self.loss = loss
         self.f_scale = f_scale
         self.weights = None if weights is None else np.asarray(weights, dtype=float)
-        self.constrain_sum_A = bool(constrain_sum_A)
-        self._penalty_weight = 1e5 * np.max(np.abs(self.y)) if self.constrain_sum_A else 0.0
         if statistic not in STATISTICS:
             raise ValueError(f"statistic must be one of {STATISTICS}, not {statistic!r}.")
         if statistic == "poisson_mle":
@@ -241,9 +237,6 @@ class MultiExpFit:
         r = self.model(t, params) - y
         if self.weights is not None:
             r = r * self.weights
-        if self.constrain_sum_A:
-            violation = np.sum(params[:self.n_exp]) - 1.0
-            r = np.append(r, self._penalty_weight * max(violation, 0.0))
         return r
 
     def _jacobian(self, params: np.ndarray, t: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -257,11 +250,6 @@ class MultiExpFit:
         jac = np.column_stack(columns)
         if self.weights is not None:
             jac = jac * self.weights[:, None]
-        if self.constrain_sum_A:
-            extra = np.zeros((1, jac.shape[1]))
-            if np.sum(A) > 1.0:
-                extra[0, :n] = self._penalty_weight
-            jac = np.vstack([jac, extra])
         return jac
 
     # -- hooks for subclasses with extra parameters -----------------------------
@@ -425,9 +413,8 @@ class MultiExpFit:
         return guess
 
     def _default_bounds(self) -> tuple[np.ndarray, np.ndarray]:
-        upper_A = np.ones(self.n_exp) if self.constrain_sum_A else np.full(self.n_exp, np.inf)
         lower = np.concatenate([np.zeros(self.n_exp), np.full(self.n_exp, 1e-10)])
-        upper = np.concatenate([upper_A, np.full(self.n_exp, np.inf)])
+        upper = np.concatenate([np.full(self.n_exp, np.inf), np.full(self.n_exp, np.inf)])
         if self.fit_offset:
             lower, upper = np.append(lower, 0.0), np.append(upper, np.inf)
         return lower, upper
@@ -474,14 +461,12 @@ class MultiExpFit:
         """Return goodness-of-fit metrics including ``r_squared``.
 
         ``"residuals"`` are the (possibly weighted) residuals as minimised by
-        the optimiser, excluding the ``constrain_sum_A`` penalty term.
+        the optimiser.
         ``"r_squared"`` is always computed from the unweighted residuals
         ``curve() - y`` so it stays meaningful with non-unit ``weights``.
         """
         result = self._require_result()
         residuals = result.fun
-        if self.constrain_sum_A:
-            residuals = residuals[:-1]
         ss_res = np.sum((self.curve() - self.y) ** 2)
         ss_tot = np.sum((self.y - np.mean(self.y)) ** 2)
         return {
@@ -503,8 +488,6 @@ class MultiExpFit:
         result = self._require_result()
         jac = np.asarray(result.jac, dtype=float)
         residuals = np.asarray(result.fun, dtype=float)
-        if self.constrain_sum_A:
-            jac, residuals = jac[:-1], residuals[:-1]
         n_params = jac.shape[1]
         dof = residuals.size - n_params
         if dof <= 0:
@@ -854,7 +837,7 @@ class IRFReconvolutionFit(MultiExpFit):
         quarter period).
     irf_background :
         Passed to :func:`prepare_irf`.
-    p0, bounds, loss, f_scale, weights, constrain_sum_A, statistic, count_scale, warn_fallback :
+    p0, bounds, loss, f_scale, weights, statistic, count_scale, warn_fallback :
         As for :class:`MultiExpFit` (``weights`` over the fitted bins).
     """
 
@@ -868,7 +851,7 @@ class IRFReconvolutionFit(MultiExpFit):
                  p0: np.ndarray | None = None,
                  bounds: tuple[np.ndarray, np.ndarray] | None = None,
                  loss: str = "linear", f_scale: float = 1.0,
-                 weights: np.ndarray | None = None, constrain_sum_A: bool = False,
+                 weights: np.ndarray | None = None,
                  statistic: str = "least_squares", count_scale: float = 1.0,
                  warn_fallback: bool = True) -> None:
         counts = np.asarray(counts, dtype=float)
@@ -907,7 +890,7 @@ class IRFReconvolutionFit(MultiExpFit):
             raise ValueError("t must have one entry per bin.")
         super().__init__(grid_t[mask], counts[mask], n_exp, offset=self._background0,
                          p0=p0, bounds=bounds, loss=loss, f_scale=f_scale, weights=weights,
-                         constrain_sum_A=constrain_sum_A, statistic=statistic,
+                         statistic=statistic,
                          count_scale=count_scale, period=None, warn_fallback=warn_fallback)
 
     # -- parameter layout ----------------------------------------------------------
@@ -1010,11 +993,6 @@ class IRFReconvolutionFit(MultiExpFit):
         jac = np.column_stack(columns)
         if self.weights is not None:
             jac = jac * self.weights[:, None]
-        if self.constrain_sum_A:
-            extra = np.zeros((1, jac.shape[1]))
-            if np.sum(p["A"]) > 1.0:
-                extra[0, :self.n_exp] = self._penalty_weight
-            jac = np.vstack([jac, extra])
         return jac
 
     # -- guesses and bounds ---------------------------------------------------------
@@ -1055,9 +1033,8 @@ class IRFReconvolutionFit(MultiExpFit):
 
     def _default_bounds(self) -> tuple[np.ndarray, np.ndarray]:
         n = self.n_exp
-        upper_A = np.ones(n) if self.constrain_sum_A else np.full(n, np.inf)
         lower = [np.zeros(n), np.full(n, self.dt / 20)]
-        upper = [upper_A, np.full(n, 100 * self.n_grid * self.dt)]
+        upper = [np.full(n, np.inf), np.full(n, 100 * self.n_grid * self.dt)]
         for name in self._extras():
             if name == "shift":
                 lower.append([self._shift0 - self._shift_span])

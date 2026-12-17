@@ -62,11 +62,15 @@ def test_curve_matches_data_shape():
     assert fit.curve().shape == t.shape
 
 
-def test_constrain_sum_a():
-    t = np.linspace(0.0, 40.0, 400)
-    y = _single_exp(t, 0.6, 4.0) + _single_exp(t, 0.3, 15.0)
-    fit = MultiExpFit(t, y, n_exp=2, constrain_sum_A=True)
-    assert np.sum(fit.parameters()["A"]) <= 1.0 + 1e-6
+def test_constrain_sum_a_was_removed():
+    # Removed in 1.24.0: with t = 0 at the rising edge, amplitudes extrapolated
+    # back to the rise may legitimately add up to more than the measured peak.
+    t = np.linspace(1.0, 40.0, 400)
+    y = _single_exp(t, 0.9, 1.0) + _single_exp(t, 0.5, 15.0)
+    with pytest.raises(TypeError):
+        MultiExpFit(t, y, n_exp=2, constrain_sum_A=True)
+    fit = MultiExpFit(t, y, n_exp=2)
+    assert np.sum(fit.parameters()["A"]) > 1.0
 
 
 def test_to_dict_keys():

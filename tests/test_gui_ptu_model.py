@@ -97,7 +97,12 @@ def test_histogram_can_be_exported_without_a_fit(handle, tmp_path):
     payload = model.histogram_payload(hist, str(handle.path), params, states)
     assert payload.metadata["analysis"] == "PTU lifetime histogram"
     [data] = payload.signals
-    assert data.units["x"] == "ns" and data.x[int(np.argmax(data.y))] == 0.0
+    # 0 ns is the rising edge, the axis of the lifetime fit, a little before the maximum
+    fit = handle.reader.fit_lifetime(hist, n_exp=1)
+    np.testing.assert_allclose(data.x, fit["shifted_histogram_x"])
+    assert data.units["x"] == "ns" and 0.0 < data.x[int(np.argmax(data.y))] < 2.0
+    assert payload.metadata["results"]["histogram"]["rise_ns"] == pytest.approx(fit["zero_ns"])
+    assert "time_after_rise_ns" not in payload.metadata["results"]["histogram"]
     text = write_payload_csv(tmp_path / "hist.csv", payload).read_text(encoding="utf-8")
     assert text.startswith("# analysis: PTU lifetime histogram")
 
@@ -323,43 +328,31 @@ def test_fit_options_validation():
     options.amp_guess[1], options.amp_max[1] = 2.0, 1.0
     with pytest.raises(ValueError, match="A2"):
         options.validate()
-    # with sum(A) <= 1 the implicit amplitude bound is 1
+    # no implicit amplitude bound (the sum(A) <= 1 constraint was removed in 1.24.0)
     options = model.FitOptions()
-    options.constrain_sum_A = True
     options.amp_guess[0] = 1.5
-    with pytest.raises(ValueError, match="A1"):
-        options.validate()
+    options.validate()
+    assert not hasattr(options, "constrain_sum_A")
 
 
-def test_fit_options_constrain_sum_only_for_normalised_data():
+def test_fit_options_amplitude_bounds_are_unbounded_by_default():
     options = model.FitOptions()
-    options.constrain_sum_A = True
-    assert options.fit_kwargs(2)["constrain_sum_A"] is True
-    # Raw counts: the constraint would cap the amplitude at 1 count.
-    assert "constrain_sum_A" not in options.fit_kwargs(2, amplitude_scale=1000.0)
-    # Unset amplitude bounds follow the constraint instead of being unbounded.
     options.tau_min[0] = 1.0
     lower, upper = options.fit_kwargs(2)["bounds"]
     np.testing.assert_allclose(lower, [0.0, 0.0, 1.0, 1e-10])
-    np.testing.assert_allclose(upper, [1.0, 1.0, np.inf, np.inf])
+    np.testing.assert_allclose(upper, [np.inf, np.inf, np.inf, np.inf])
+    assert "constrain_sum_A" not in options.fit_kwargs(2)
     # An explicit amplitude bound is kept.
     options.amp_max[1] = 0.8
     assert options.fit_kwargs(2)["bounds"][1][1] == 0.8
 
 
-def test_fit_options_constrain_sum_applies_to_normalised_fit(handle):
-    # The lifetime fit has no 'Normalise' any more (v1.6.0): the constraint acts
-    # on the normalised per-bin fits and leaves the raw-count fit alone.
-    options = model.FitOptions()
-    options.constrain_sum_A = True
-    signal = model.compute_lifetime_trace(handle, model.TraceParams(bintime=1.0),
-                                          model.LifetimeTraceParams(bintime=60.0, n_exp=2),
-                                          options=options)
-    sums = np.nansum(signal.meta["amplitudes_fit"], axis=1)
-    assert np.all(sums[np.isfinite(signal.y)] <= 1.0 + 1e-3)
+def test_fit_summary_names_the_time_zero(handle):
     result = model.compute_fit(handle, model.TraceParams(bintime=1.0),
-                               model.FitParams(n_exp=2), model.StateParams(), options=options)
-    assert np.sum(result.fit["A_fit"]) > 10     # counts, not capped at 1
+                               model.FitParams(n_exp=1), model.StateParams())
+    summary = model.fit_summary(result.fit)
+    assert summary["zero"].startswith("rising edge at ")
+    assert result.fit["zero_from"] == "rise"
 
 
 def test_fit_respects_lifetime_bounds(handle):

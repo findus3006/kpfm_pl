@@ -3,11 +3,11 @@ import pytest
 
 from kpfm_pl.utils import (
     bin_average,
+    decay_zero,
     derivative,
     downsample_sum,
     feature_scale,
     fit_window_mask,
-    inflection_left_bound,
     left_bound_fraction,
     linear_line_level,
     nearest_index,
@@ -219,40 +219,73 @@ def test_left_bound_fraction_with_smoothing():
     assert 10 <= idx <= 29
 
 
-def test_inflection_left_bound_ignores_the_rising_edge():
-    # A rising sigmoid has its only inflection before the maximum (at the end),
-    # i.e. on the rising edge, so there is none to start a tail fit at.
-    x = np.linspace(-5, 5, 200)
-    y = 1.0 / (1.0 + np.exp(-x))
-    assert inflection_left_bound(y, smoothing=1.5) is None
-    # mirrored it is a falling edge: the inflection near the centre is found
-    idx = inflection_left_bound(y[::-1], smoothing=1.5)
-    assert idx is not None and abs(idx - 100) <= 3
+def test_fit_window_mask_inflection_mode_was_removed():
+    y = np.exp(-np.arange(50.0) / 10.0)
+    with pytest.raises(ValueError, match="removed"):
+        fit_window_mask(np.arange(50.0), y, "inflection")
 
 
-def test_inflection_left_bound_is_on_the_falling_edge():
-    # Gaussian peak at index 50: inflection points at 50 -/+ 8 (sigma)
-    x = np.arange(200, dtype=float)
-    y = np.exp(-0.5 * ((x - 50.0) / 8.0) ** 2)
-    idx = inflection_left_bound(y, smoothing=0.5)
-    assert idx is not None and abs(idx - 58) <= 1
-    t_shifted = x - 50.0
-    mask = fit_window_mask(t_shifted, y, "inflection", smoothing=0.5)
-    assert np.array_equal(mask, t_shifted >= t_shifted[idx])
+def test_fit_window_mask_manual_starts_1_after_the_zero_by_default():
+    t = np.arange(-5.0, 20.0, 0.5)
+    mask = fit_window_mask(t, np.ones(t.size), "manual")
+    assert t[mask][0] == 1.0 and t[mask][-1] == t[-1]
 
 
-def test_fit_window_mask_inflection_falls_back_to_the_maximum():
-    # a sharp peak without any inflection point within the top 10 %
-    y = np.array([0.0, 0.0, 10.0, 0.0, 0.0, 0.0])
-    t_shifted = np.arange(y.size, dtype=float) - 2.0
-    assert inflection_left_bound(y) is None
-    mask = fit_window_mask(t_shifted, y, "inflection", smoothing=0.5)
-    assert np.array_equal(mask, t_shifted >= 0.0)
+def _periodic_decay(n=1600, dt=0.064e-9, edge_bin=150.0, tau=120e-9, jitter=0.25e-9,
+                    period=None):
+    """Expected counts of a decay of lifetime ``tau`` excited at ``edge_bin``.
+
+    The excitation is a Gaussian IRF of width ``jitter``; with long lifetimes
+    the earlier pulses add a pedestal (periodic sum over 20 periods).
+    """
+    from scipy.special import erf
+    period = n * dt if period is None else period
+    t = (np.arange(n) + 0.5) * dt - edge_bin * dt
+    y = np.zeros(n)
+    for k in range(20):
+        s = t + k * period
+        # exp decay convolved with a Gaussian (exponentially modified Gaussian)
+        y += 0.5 * np.exp(-s / tau + jitter ** 2 / (2 * tau ** 2)) * (
+            1 + erf((s - jitter ** 2 / tau) / (np.sqrt(2) * jitter)))
+    return np.arange(n) * dt, y
 
 
-def test_inflection_left_bound_returns_none_for_short_peak():
-    y = np.array([0.0, 0.0, 10.0, 0.0, 0.0])
-    assert inflection_left_bound(y) is None
+def test_decay_zero_finds_the_rise_not_the_noisy_maximum():
+    # A slow decay with few counts: the flat top's highest bin lies anywhere
+    # in the first nanoseconds, the rise stays put.
+    x, expected = _periodic_decay()
+    rng = np.random.default_rng(3)
+    edges = []
+    for _ in range(5):
+        counts = rng.poisson(80 * expected / expected.max())
+        zero, found = decay_zero(x, counts)
+        assert found
+        edges.append(zero)
+        # the true excitation is at bin 150 (9.6 ns)
+        assert abs(zero - 150 * 0.064e-9) < 0.3e-9
+    assert np.ptp(edges) < 0.4e-9
+
+
+def test_decay_zero_wrapped_rise_lies_before_the_window():
+    x, y = _periodic_decay()
+    rolled = 1000 * np.roll(y, -152) / y.max()   # counts; rise 2 bins before the start
+    zero, found = decay_zero(x, rolled)
+    assert found and -0.4e-9 < zero < 0.0
+
+
+def test_decay_zero_falls_back_to_the_maximum():
+    x = np.arange(10.0)
+    y = np.array([0.0, 1, 5, 2, 1, 0, 0, 0, 0, 0])
+    assert decay_zero(x, y) == (2.0, False)            # too few bins
+    flat = np.ones(64)
+    assert decay_zero(np.arange(64.0), flat) == (0.0, False)   # no rise
+    # dark counts only: a noise bump is no rise
+    noise = np.random.default_rng(0).poisson(50.0, 1600).astype(float)
+    x = np.arange(1600) * 0.064e-9
+    zero, found = decay_zero(x, noise)
+    assert not found and zero == x[np.argmax(noise)]
+    # unless the check is switched off (values that are not counts)
+    assert decay_zero(x, noise, min_significance=None)[1]
 
 
 def test_linear_line_level_axis0_removes_tilt():

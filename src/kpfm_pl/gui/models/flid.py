@@ -93,7 +93,7 @@ class FlidParams:
     ``mode``/``fraction``/``smoothing``/``start``/``end`` are the FLID's own
     fit window (part of each decay that is fitted or averaged), ``method`` is
     ``"fit"``, ``"mean_arrival"`` or ``"both"``. ``prerise`` also fits the
-    bins more than ``prerise_gap`` ns before the histogram maximum (per-bin
+    bins more than ``prerise_gap`` ns before the rising edge (per-bin
     tail fits only, not the mean arrival time). ``exclude_seam`` leaves out
     the lifetime bins that are not fully inside one laser period
     (``PTU.seam_bins``), for both methods. ``min_counts`` (0 disables),
@@ -115,7 +115,7 @@ class FlidParams:
     mode: str = "fraction"
     fraction: float = 0.95
     smoothing: float = 2.0
-    start: float = 0.0
+    start: float = 1.0
     end: float | None = None
     region: str = "each"
     roi: int = 0

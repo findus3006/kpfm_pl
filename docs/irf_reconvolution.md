@@ -27,11 +27,15 @@ There are two ways to deal with this:
   when all lifetimes are much longer than the IRF width; PicoQuant
   recommends it only for "lifetimes … significantly longer than the FWHM of
   the instrument response function" and notes that the start of the fit range
-  "is usually a bit arbitrary" [7]. Because `t = 0` is put at the peak (or
-  the fit start), the amplitudes depend on that choice: each `aᵢ` is scaled by
-  `exp(t_start/τᵢ)`, which biases amplitude ratios and intensity fractions
-  towards the long components. The lifetimes themselves are robust only if
-  `τ ≫ FWHM`.
+  "is usually a bit arbitrary" [7]. The amplitudes depend on where `t = 0`
+  is put: placed a time `Δ` after the excitation, each `aᵢ` is scaled by
+  `exp(−Δ/τᵢ)`, which biases amplitude ratios and intensity fractions
+  towards the long components. `kpfm_pl` therefore puts `t = 0` at the
+  rising edge (half height of the rise), which is the excitation time to
+  within about the IRF width (see
+  [lifetime_fitting.md](lifetime_fitting.md#2-the-tail-fit)); the
+  amplitudes are then extrapolated from the fit start back to it. The
+  lifetimes themselves are robust only if `τ ≫ FWHM`.
 - **Reconvolution fit** (iterative reconvolution). Convolve the model decay
   with the *measured* IRF and fit the **whole** histogram, including the rising
   edge [1, 9, 10]. Short components that are hidden under the IRF become
@@ -194,7 +198,9 @@ excitation time. Derived quantities:
 - amplitude-weighted lifetime `τ_amp = Σ aᵢτᵢ / Σ aᵢ`
 - intensity-weighted lifetime `τ_int = Σ aᵢτᵢ² / Σ aᵢτᵢ` [5]
 
-Unlike in a tail fit, none of these depends on where `t = 0` is put.
+None of these depends on where `t = 0` of the time axis is put: the fit
+places the IRF itself (`δ`). The axis of the plot still starts at the
+rising edge, as for the tail fit.
 
 ## 7. Pitfalls specific to `kpfm_pl` data
 
@@ -215,8 +221,10 @@ Unlike in a tail fit, none of these depends on where `t = 0` is put.
   Bound parameters, fix what is known, and only free `s` if scatter is
   expected.
 - **Fit window.** A reconvolution fit must include the rising edge and some
-  bins before it. The automatic fit-start modes therefore fit the whole
-  period; *Manual* fits only the bins between start and end.
+  bins before it. *Falling edge (fraction)* therefore fits the whole
+  period; *Manual* fits only the bins between start and end, in ns after the
+  rising edge. Choose a negative start, so that the rise and some bins
+  before it are fitted.
 
 ## 8. What `kpfm_pl` fits
 

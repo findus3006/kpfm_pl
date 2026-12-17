@@ -20,7 +20,6 @@ __all__ = [
     "resample",
     "bin_average",
     "left_bound_fraction",
-    "inflection_left_bound",
     "fit_window_mask",
     "prerise_mask",
     "lifetime_from_truncated_mean",
@@ -32,6 +31,7 @@ __all__ = [
     "trigger_points",
     "photon_correlation",
     "rising_edge_position",
+    "decay_zero",
     "peak_delay",
     "pulsed_g2_zero",
 ]
@@ -153,44 +153,6 @@ def left_bound_fraction(y: np.ndarray, fraction: float = 0.95, smoothing: float 
     return peak + int(below[0]) if below.size else peak
 
 
-def inflection_left_bound(y: np.ndarray, smoothing: float = 1.5) -> int | None:
-    """Index of the dominant inflection point after the maximum, within the top 10 % of ``y``.
-
-    On the falling edge the peak (curved downwards) turns into the decay
-    (curved upwards); the inflection point is where the decay is steepest.
-    Only samples at or after the maximum of the smoothed curve are searched,
-    so the inflection of the rising edge is never chosen. Returns ``None``
-    when no curvature sign change is found there.
-    """
-    y = np.asarray(y, dtype=float)
-    y_smooth = ndimage.gaussian_filter1d(y, sigma=smoothing)
-    peak = int(np.argmax(y_smooth))
-    threshold = 0.10 * np.max(y)
-    indices = np.flatnonzero(y >= threshold)
-    indices = indices[indices >= peak]
-    if len(indices) < 3:
-        return None
-
-    d2y = np.gradient(np.gradient(y_smooth))
-    d2y_sub = d2y[indices]
-
-    crossings = [indices[i] for i in range(1, len(d2y_sub))
-                 if np.sign(d2y_sub[i - 1]) != np.sign(d2y_sub[i])]
-    if not crossings:
-        return None
-    if len(crossings) == 1:
-        return int(crossings[0])
-
-    # Pick the crossing with the largest curvature jump.
-    best, best_jump = crossings[0], -np.inf
-    for idx in crossings:
-        j = int(np.where(indices == idx)[0][0])
-        jump = abs(d2y_sub[j] - d2y_sub[j - 1])
-        if jump > best_jump:
-            best_jump, best = jump, idx
-    return int(best)
-
-
 def fit_window_mask(
     t_shifted: np.ndarray,
     y: np.ndarray,
@@ -198,43 +160,45 @@ def fit_window_mask(
     *,
     fraction: float = 0.95,
     smoothing: float = 2.0,
-    start: float = 0.0,
+    start: float = 1.0,
     end: float | None = None,
 ) -> np.ndarray:
-    """Boolean mask selecting the fit window of a (peak-shifted) decay curve.
+    """Boolean mask selecting the fit window of a decay curve.
 
     Shared by the lifetime fit and the FLID map so both pick their fit window
-    identically. ``t_shifted`` is the time axis shifted so the peak sits at zero;
-    ``y`` is the curve used to locate the left bound.
+    identically. ``t_shifted`` is the time axis with its zero at the rising
+    edge of the decay (see :func:`decay_zero`); ``y`` is the curve used to
+    locate the left bound.
 
     ``mode``:
 
     * ``"fraction"`` -- start where the falling edge has dropped to
       ``fraction`` of the (``smoothing``-blurred) maximum (see
-      :func:`left_bound_fraction`).
-    * ``"inflection"`` -- start at the dominant inflection point after the
-      maximum (see :func:`inflection_left_bound`; falls back to the maximum).
+      :func:`left_bound_fraction`). Depends on the shape of the peak, so on
+      a flat, noisy top it moves from one histogram to the next.
     * ``"manual"`` -- keep ``start <= t_shifted <= end`` (``end=None`` uses the
-      last sample).
+      latest time). The default ``start`` of 1 time unit (1 ns on a
+      nanosecond axis) starts the window the same time after the rise in
+      every histogram.
     """
     t_shifted = np.asarray(t_shifted, dtype=float)
     y = np.asarray(y, dtype=float)
     if mode == "fraction":
         lb = left_bound_fraction(y, fraction, smoothing)
         return t_shifted >= t_shifted[lb]
-    if mode == "inflection":
-        lb = inflection_left_bound(y, smoothing)
-        if lb is None:
-            lb = int(np.argmax(ndimage.gaussian_filter1d(y, sigma=smoothing)))
-        return t_shifted >= t_shifted[lb]
     if mode == "manual":
-        end = t_shifted[-1] if end is None else end
+        # The latest time, not the last bin: a folded axis need not be sorted.
+        end = np.max(t_shifted) if end is None else end
         return (t_shifted >= start) & (t_shifted <= end)
+    if mode == "inflection":
+        raise ValueError("The 'inflection' fit-start mode was removed in version 1.24.0 "
+                         "(it failed on decays with a high floor); use 'fraction' or "
+                         "'manual'.")
     raise ValueError(f"Unknown mode: {mode!r}")
 
 
 def prerise_mask(t_shifted: np.ndarray, gap: float = 2.0) -> np.ndarray:
-    """Boolean mask of the bins before the rising edge of a (peak-shifted) decay curve.
+    """Boolean mask of the bins before the rising edge of a decay curve.
 
     With periodic excitation these bins hold the tail of the previous laser
     pulse (plus the constant background): a bin at ``t < 0`` continues the
@@ -244,11 +208,12 @@ def prerise_mask(t_shifted: np.ndarray, gap: float = 2.0) -> np.ndarray:
     Parameters
     ----------
     t_shifted :
-        Time axis shifted so the peak sits at zero (as for
+        Time axis with its zero at the rising edge (as for
         :func:`fit_window_mask`).
     gap :
-        The region ends ``gap`` before the peak (same unit as ``t_shifted``),
-        which keeps the rising edge itself out. Must be finite and ``>= 0``.
+        The region ends ``gap`` before the rising edge (same unit as
+        ``t_shifted``), which keeps the rise itself out. Must be finite and
+        ``>= 0``.
 
     Returns
     -------
@@ -638,6 +603,87 @@ def rising_edge_position(histogram: np.ndarray, coarse: float, fine: float) -> f
     before, after = smoothed[(i - 1) % n], smoothed[i % n]
     fraction = (half - before) / (after - before) if after != before else 0.5
     return float(((i - 1) + fraction) % n)
+
+
+def decay_zero(x: np.ndarray, y: np.ndarray, *, coarse: float = 1e-9,
+               fine: float = 200e-12,
+               min_significance: float | None = 4.0) -> tuple[float, bool]:
+    """Zero time of a decay histogram: the half-height point of its rise.
+
+    The rise marks the moment of excitation (the centre of the instrument
+    response), so amplitudes fitted on a time axis with this zero say how
+    much of each component the excitation produced. The maximum of the
+    histogram is no such reference: for a slow decay the top is flat, and
+    with few counts its highest bin lies anywhere in the first nanoseconds
+    of the decay.
+
+    The edge is found by :func:`rising_edge_position` (histogram treated as
+    one laser period) with smoothing widths of ``coarse`` and ``fine`` in the
+    units of ``x`` (defaults: 1 ns and 200 ps for an axis in seconds), at
+    most 1/40 and 1/200 of the histogram span and at least 2 and 1 bins. A
+    rise that wraps around the end of the window is placed just before the
+    start, so the zero always lies before the maximum. For photon counts
+    (``min_significance``) the rise must exceed the counting noise: the top
+    after the edge (``fine``-smoothed) must lie ``min_significance`` Poisson
+    standard deviations above the level before it, otherwise a noise
+    fluctuation of a histogram without a decay (dark counts only) would pose
+    as the rise.
+
+    Parameters
+    ----------
+    x :
+        Equally spaced histogram axis, ``x[i]`` the position of bin ``i``.
+    y :
+        Counts per bin.
+    coarse, fine :
+        Smoothing widths in the units of ``x``.
+    min_significance :
+        Required height of the rise in standard deviations of the counting
+        noise of the smoothed top. ``None`` skips the check (for ``y`` that
+        are not photon counts).
+
+    Returns
+    -------
+    (zero, found) : tuple[float, bool]
+        ``zero`` on the axis of ``x``; ``found`` is ``False`` when no rise
+        was found (too few bins, no rise) and ``zero`` is the position of the
+        maximum instead.
+    """
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if y.size == 0:
+        return float("nan"), False
+    peak = int(np.argmax(y))
+    fallback = (float(x[peak]), False)
+    if y.size < 17 or x.size != y.size:
+        return fallback
+    dx = float(np.median(np.diff(x)))
+    if not np.isfinite(dx) or dx <= 0:
+        return fallback
+    span = dx * y.size
+    c = max(min(coarse, span / 40) / dx, 2.0)
+    f = max(min(fine, span / 200) / dx, 1.0)
+    try:
+        edge = rising_edge_position(y, c, f)
+    except ValueError:
+        return fallback
+    if not np.isfinite(edge):
+        return fallback
+    smoothed = ndimage.gaussian_filter1d(y, f, mode="wrap")
+    if min_significance is not None:
+        width = max(int(round(c)), 1)
+        k = int(edge)
+        base = float(y[np.arange(k - 5 * width, k - 2 * width) % y.size].mean())
+        peak = float(smoothed[np.arange(k, k + 3 * width + 1) % y.size].max())
+        # Variance of a Gaussian-smoothed Poisson count: m / (2 sqrt(pi) f).
+        noise = np.sqrt(max(peak, 1.0) / (2.0 * np.sqrt(np.pi) * f))
+        if peak - base < min_significance * noise:
+            return fallback
+    top = int(np.argmax(smoothed))
+    if edge > top:
+        # The rise wraps around the end of the window: it lies before bin 0.
+        edge -= y.size
+    return float(x[0] + edge * dx), True
 
 
 def peak_delay(lags: np.ndarray, counts: np.ndarray, period: float) -> float:

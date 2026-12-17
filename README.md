@@ -96,6 +96,8 @@ triggers = ptu.laser_triggers()                # [{"index", "time"}, ...] from t
 
 states = ptu.threshold(off=0.1, on=0.6)        # {"on": Signal, "off": Signal} lifetime histograms
 fit = ptu.fit_lifetime(states["on"], n_exp=2)  # dict: A, tau (ns), curve, quality, ... (Poisson MLE)
+# t = 0 is the rising edge (the excitation): the amplitudes A refer to it.
+same = ptu.fit_lifetime(states["on"], n_exp=2, mode="manual", start=1.0)  # window from 1 ns after the rise
 print(fit["tau"], fit["quality"]["reduced_chi_squared"])  # ≈ 1 for a good fit
 print(fit["tau_int"], fit["tau_int_err"])     # intensity-weighted mean lifetime ± error
 print(fit["tau_amp"], fit["f_amp"], fit["f_int"])  # amplitude-weighted mean, A and intensity fractions
@@ -239,7 +241,7 @@ jpks = pick_folder(r"D:\Measurements")               # all .jpk files below a ch
 | [`selector`](src/kpfm_pl/selector.py) | `InteractiveBoxSelector`, `SingleBoxSelector`, `DraggableCircle` | [plotting.md](docs/plotting.md) |
 | [`fitting`](src/kpfm_pl/fitting.py) | `MultiExpFit` (used by `PTU`; least squares or Poisson MLE with a fallback to least squares when it does not converge, optional fitted offset, incomplete-decay correction), `IRFReconvolutionFit` (fit with a measured IRF; `prepare_irf`, `exp_kernel`, `irf_fwhm`), `poisson_chi_squared` (fit quality and BIC of photon counts), `poisson_deviance`, `fit_warnings` (signs of over-fitting), `mean_lifetime` (τ_int/τ_amp), `amplitude_fractions`, `intensity_fractions`; `gaussian2d`, `fit_gaussian2d`, `peak_power_density` for laser spot profiles | docstrings |
 | [`io`](src/kpfm_pl/io.py) | `pick_files`, `pick_folder` (tkinter dialogs), `sort_measurement_files` | docstrings |
-| [`utils`](src/kpfm_pl/utils.py) | smoothing, resampling, fit-window selection, AFM levelling, image shift, trigger points, photon correlation and g2(0) | docstrings |
+| [`utils`](src/kpfm_pl/utils.py) | smoothing, resampling, fit-window selection, time zero of a decay (`decay_zero`: its rising edge), AFM levelling, image shift, trigger points, photon correlation and g2(0) | docstrings |
 | [`core`](src/kpfm_pl/core.py) | `Signal`, `Image` | – |
 | [`gui`](src/kpfm_pl/gui) | optional PySide6 desktop GUI (`kpfm-pl-gui`); not imported by the core | [gui.md](docs/gui.md) |
 

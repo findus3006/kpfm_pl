@@ -36,6 +36,7 @@ from .fitting import (
 )
 from .utils import (
     TriggerPoint,
+    decay_zero,
     fit_window_mask,
     lifetime_from_truncated_mean,
     peak_delay,
@@ -198,6 +199,35 @@ def _weighted_mean_lifetime(taus: np.ndarray, amps: np.ndarray,
     weight (all ``A = 0``) give NaN.
     """
     return np.asarray(mean_lifetime(amps, taus, kind), dtype=float)
+
+
+#: A component that has fallen below this fraction by the start of the fit
+#: window has an amplitude the data do not determine (see
+#: :func:`_decayed_before_window`).
+DECAYED_BEFORE_WINDOW = 1e-3
+
+
+def _decayed_before_window(taus, start_ns: float) -> list[str]:
+    """Warnings for components that have decayed before the tail-fit window starts.
+
+    The amplitudes refer to the rising edge, ``start_ns`` before the window.
+    A component that has fallen below :data:`DECAYED_BEFORE_WINDOW` of its
+    amplitude by then is extrapolated over that many decades: its amplitude
+    (and every fraction or mean lifetime built from it) is not determined by
+    the data, and the over-fitting warnings may then blame another component.
+    """
+    if taus is None or not np.isfinite(start_ns) or start_ns <= 0:
+        return []
+    out = []
+    for i, tau in enumerate(np.atleast_1d(np.asarray(taus, dtype=float)), 1):
+        if np.isfinite(tau) and tau > 0 and np.exp(-start_ns / tau) < DECAYED_BEFORE_WINDOW:
+            out.append(
+                f"Component {i} (τ = {tau:.3g} ns) has decayed below "
+                f"{DECAYED_BEFORE_WINDOW:.1%} before the fit window starts "
+                f"({start_ns:.3g} ns after the rise): its amplitude, the fractions and "
+                "the mean lifetimes are not determined by the data. Use fewer components "
+                "or start the window earlier.")
+    return out
 
 
 def _check_mean_lifetime(kind: str) -> None:
@@ -1918,13 +1948,67 @@ class PTU:
             out["channels"] = list(self.selected_channels)
         return out
 
+    def _rise_axis(self, x_ns: np.ndarray, y: np.ndarray, *,
+                   warn: bool = True) -> tuple[np.ndarray, float, bool]:
+        """``(t_ns, zero_ns, found)``: time after the rising edge of a histogram.
+
+        ``x_ns`` is the histogram's lifetime axis in ns, ``y`` its counts. The
+        zero is the half-height point of the rise (:func:`~kpfm_pl.utils.decay_zero`),
+        found on one laser period of the histogram; the seam bins
+        (:meth:`seam_bins`) are bridged first so a partly covered bin cannot
+        pose as an edge. A histogram whose rise wraps around the end of the
+        window gets the bins after the rise folded back by one period. If no
+        rise is found the maximum is the zero (``found`` is ``False``; with
+        ``warn`` a ``RuntimeWarning`` says so).
+        """
+        x_ns = np.asarray(x_ns, dtype=float)
+        y = np.asarray(y, dtype=float)
+        period = self._period_ns()
+        resolution = getattr(self, "resolution", None)
+        n = y.size
+        wrap = n
+        periodic = False
+        if period is not None and resolution and n == self.n_lt_bins:
+            full = int(np.ceil(self.rep_time / resolution - 1e-6))
+            periodic = full <= n
+            wrap = min(full, n)
+            seam = self.seam_bins()[:wrap]
+            y = y[:wrap].copy()
+            if seam.any() and not seam.all():
+                idx = np.arange(wrap)
+                good = ~seam
+                y[seam] = np.interp(idx[seam], idx[good], y[good], period=wrap)
+        zero, found = decay_zero(x_ns[:wrap], y[:wrap], coarse=1.0, fine=0.2)
+        if not found and warn:
+            warnings.warn(
+                f"{self.filepath.stem}: no rising edge found in the lifetime histogram; "
+                "its maximum is used as the zero of the time axis instead.",
+                RuntimeWarning, stacklevel=3)
+        t_ns = x_ns - zero
+        if periodic:
+            # Only after a rise that wraps around the window end can a bin lie a
+            # whole period after the zero: it belongs just after the rise.
+            t_ns = np.where(t_ns >= period, t_ns - period, t_ns)
+        return t_ns, float(zero), bool(found)
+
+    def time_after_rise(self, histogram: Signal) -> np.ndarray:
+        """Time axis of a lifetime ``histogram`` in ns after its rising edge.
+
+        The zero is the half-height point of the rise, the moment of
+        excitation, which every lifetime fit uses as ``t = 0`` (the
+        amplitudes refer to it). Falls back to the histogram maximum, with a
+        warning, if no rise is found.
+        """
+        x_ns = np.asarray(histogram["x"], dtype=float) * 1e9
+        return self._rise_axis(x_ns, np.asarray(histogram["y"], dtype=float))[0]
+
     def _prerise_bins(self, t_ns: np.ndarray, window: np.ndarray, gap: float,
                       seam: np.ndarray | None = None) -> np.ndarray:
         """Bins before the rising edge that are fitted together with the tail.
 
-        ``t_ns`` is the lifetime axis with the histogram maximum at 0,
+        ``t_ns`` is the lifetime axis with the rising edge at 0,
         ``window`` the tail-fit window (its bins are not counted twice),
-        ``gap`` the distance in ns the region keeps from the maximum, see
+        ``gap`` the distance in ns the region keeps from the rise, see
         :func:`~kpfm_pl.utils.prerise_mask`, and ``seam`` the seam bins to
         leave out (:meth:`seam_bins`).
         """
@@ -1935,7 +2019,7 @@ class PTU:
             pre &= ~seam
         if not pre.any():
             raise ValueError(
-                f"No lifetime bins lie more than {gap:g} ns before the histogram maximum; "
+                f"No lifetime bins lie more than {gap:g} ns before the rising edge; "
                 "there is nothing before the rise to fit (prerise).")
         return pre
 
@@ -2270,22 +2354,23 @@ class PTU:
     def _lifetime_window(self, matrix: np.ndarray, mode: str, fraction: float,
                          smoothing: float, start: float, end: float | None,
                          ) -> tuple[np.ndarray, float, np.ndarray]:
-        """``(lt_ns, t0_ns, mask)``: the common fit window of the bins in ``matrix``.
+        """``(t_ns, zero_ns, mask)``: the common fit window of the bins in ``matrix``.
 
         ``mask`` is over the native lifetime bins; the window is chosen on the
-        summed histogram of all selected bins, with its maximum at ``t0_ns``.
+        summed histogram of all selected bins, ``t_ns`` is the time of each
+        lifetime bin after its rising edge, which lies at ``zero_ns`` on the
+        lifetime axis (see :meth:`_rise_axis`).
         """
-        lt_ns = self.lt_time * 1e9
-        lt_roi = matrix.sum(axis=0)
-        t0_ns = float(lt_ns[int(np.argmax(lt_roi))])
-        mask = fit_window_mask(lt_ns - t0_ns, lt_roi, mode, fraction=fraction,
+        lt_roi = np.asarray(matrix.sum(axis=0), dtype=float)
+        t_ns, zero_ns, _ = self._rise_axis(self.lt_time * 1e9, lt_roi)
+        mask = fit_window_mask(t_ns, lt_roi, mode, fraction=fraction,
                                smoothing=smoothing, start=start, end=end)
-        return lt_ns, t0_ns, mask
+        return t_ns, zero_ns, mask
 
     def _fit_time_bin_lifetimes(
         self, sel: dict[str, Any], *, n_exp: int = 1, bins: int = 1,
         mode: str = "fraction", fraction: float = 0.95,
-        smoothing: float = 2.0, start: float = 0.0,
+        smoothing: float = 2.0, start: float = 1.0,
         end: float | None = None, weighting: str = DEFAULT_BIN_WEIGHTING,
         decay_correction: bool = True,
         irf: dict[str, Any] | None = None,
@@ -2319,12 +2404,12 @@ class PTU:
         # Use the selected region to choose one common lifetime fit window, then
         # fit each selected row independently. Unselected/invalid/failed rows
         # remain NaN so their positions stay aligned with ``time``.
-        lt_ns, t0_ns, mask = self._lifetime_window(
+        t_ns, _, mask = self._lifetime_window(
             matrix[selected, :], mode, fraction, smoothing, start, end)
         seam = self._seam_mask(mask.size, exclude_seam)
         pre = np.zeros(mask.shape, dtype=bool)
         if prerise:
-            pre = self._prerise_bins(lt_ns - t0_ns, mask, prerise_gap, seam)
+            pre = self._prerise_bins(t_ns, mask, prerise_gap, seam)
         if background_rate is not None and (not np.isfinite(background_rate)
                                             or background_rate < 0):
             raise ValueError("background_rate must be a finite, non-negative number or None.")
@@ -2333,14 +2418,14 @@ class PTU:
         if group_starts.size < 2:
             raise ValueError("bins must leave at least two lifetime groups for fitting.")
         group_sizes = np.minimum(bins, matrix.shape[1] - group_starts)
-        binned_lt = np.add.reduceat(lt_ns, group_starts) / group_sizes
+        binned_t = np.add.reduceat(t_ns, group_starts) / group_sizes
         # Only groups whose bins all lie in the window: a group straddling the
         # window start would add rising-edge bins at its mean time (too few
         # counts there, so the fitted lifetimes come out too long). A group
         # holding a seam bin is left out as a whole.
         outside = np.add.reduceat(seam.astype(int), group_starts) > 0
         mask = (np.add.reduceat(mask.astype(int), group_starts) == group_sizes) & ~outside
-        t_rel = binned_lt - t0_ns
+        t_rel = binned_t
         if prerise:
             # A group lies before the rise only if all its bins do, and the
             # wrapped times need groups that are fully inside the period.
@@ -2424,7 +2509,11 @@ class PTU:
         lt_ns = self.lt_time[:wrap] * 1e9
         t_binned = np.add.reduceat(lt_ns, starts) / sizes
         summed = binned[selected].sum(axis=0)
-        t_rel = t_binned - t_binned[int(np.argmax(summed))]
+        # The zero (rising edge) is found on the native bins of the summed decay.
+        _, zero_ns, _ = self._rise_axis(
+            self.lt_time * 1e9, np.asarray(matrix[selected].sum(axis=0), dtype=float))
+        t_rel = t_binned - zero_ns
+        t_rel = np.where(t_rel >= self._period_ns(), t_rel - self._period_ns(), t_rel)
         if mode == "manual":
             mask = fit_window_mask(t_rel, summed, "manual", start=start, end=end)
         else:
@@ -2506,7 +2595,7 @@ class PTU:
                        y_min: float | None = None, y_max: float | None = None,
                        bintime: float = 50e-3, n_exp: int = 1, bins: int = 1,
                        mode: str = "fraction", fraction: float = 0.95,
-                       smoothing: float = 2.0, start: float = 0.0,
+                       smoothing: float = 2.0, start: float = 1.0,
                        end: float | None = None,
                        laser_pulse: bool | None = None,
                        weighting: str = DEFAULT_BIN_WEIGHTING,
@@ -2540,6 +2629,9 @@ class PTU:
         corrected for the incomplete decay of earlier laser pulses as in
         :meth:`fit_lifetime`; the uncorrected ones are in
         ``signal.meta["amplitudes_fit"]``.
+        The fit window and the zero of the time axis (the rising edge, see
+        :meth:`fit_lifetime`) are chosen once on the summed histogram of the
+        selected bins and shared by every bin.
         By default, the trace inherits the ``laser_pulse`` mode of the most
         recent :meth:`time_trace` call.  Pass the option explicitly when no
         time trace has been generated first.
@@ -2569,7 +2661,7 @@ class PTU:
         total counts``; default 0).
 
         Without ``irf`` (tail fits), ``prerise`` also fits the bins that lie
-        more than ``prerise_gap`` ns before the histogram maximum, at their
+        more than ``prerise_gap`` ns before the rising edge, at their
         time since the previous pulse, as in :meth:`fit_lifetime`. The
         constant offset of a bin is never fitted (too few photons): it is
         ``background_rate`` (counts per second and lifetime bin, e.g. from
@@ -2633,7 +2725,7 @@ class PTU:
                            y_min: float | None = None, y_max: float | None = None,
                            bintime: float = 50e-3,
                            mode: str = "fraction", fraction: float = 0.95,
-                           smoothing: float = 2.0, start: float = 0.0,
+                           smoothing: float = 2.0, start: float = 1.0,
                            end: float | None = None,
                            laser_pulse: bool | None = None,
                            truncation_correction: bool = True,
@@ -2655,7 +2747,7 @@ class PTU:
         of the decay at the window start ``t0``:
         ``sum(a_i tau_i**2) / sum(a_i tau_i)`` with ``a_i = A_i exp(-t0/tau_i)``,
         longer than the ``tau_int`` of the fits (amplitudes at ``t = 0``, the
-        histogram maximum) for ``t0 > 0``, since the short components have
+        rising edge) for ``t0 > 0``, since the short components have
         already faded. The window of length ``T`` cuts off late photons, so
         the mean is too short: ``tau - T / (exp(T / tau) - 1)`` for one
         exponential. ``truncation_correction=True`` (default) inverts this
@@ -2673,7 +2765,7 @@ class PTU:
             is not below ``T / 2``). ``meta`` holds ``mean_arrival`` (the
             uncorrected mean in ns), ``photons`` (dark-corrected photons in
             the window), ``window_ns`` (``T``), ``window_start_ns`` (relative
-            to the histogram maximum), ``dark_per_channel`` and, as in
+            to the rising edge), ``dark_per_channel`` and, as in
             :meth:`lifetime_trace`, ``counts``, ``roi``, ``bintime`` and
             ``count_check``.
         """
@@ -2683,8 +2775,9 @@ class PTU:
             coverage=coverage, auto_bintime=auto_bintime,
         )
         time, matrix, selected = sel["time"], sel["matrix"], sel["selected"]
-        lt_ns, t0_ns, mask = self._lifetime_window(
+        t_ns, zero_ns, mask = self._lifetime_window(
             matrix[selected, :], mode, fraction, smoothing, start, end)
+        lt_ns = self.lt_time * 1e9
         channels = np.flatnonzero(mask & ~self._seam_mask(mask.size, exclude_seam))
         if channels.size < 2:
             raise ValueError("The selected lifetime fit window contains fewer than two bins.")
@@ -2720,7 +2813,7 @@ class PTU:
             units={"x": "s", "y": "ns"},
             meta={**self._trace_meta(sel, "mean_arrival"), "mean_arrival": mean,
                   "photons": photons, "window_ns": window_ns,
-                  "window_start_ns": window_start - t0_ns,
+                  "window_start_ns": float(t_ns[channels[0]]),
                   "dark_per_channel": dark,
                   "truncation_correction": bool(truncation_correction),
                   "exclude_seam": bool(exclude_seam)},
@@ -2734,7 +2827,7 @@ class PTU:
              lifetime_range: tuple[float, float] | None = None,
              intensity_range: tuple[float, float] | None = None,
              mode: str = "fraction", fraction: float = 0.95, smoothing: float = 2.0,
-             start: float = 0.0, end: float | None = None, sigma: float = 1.5,
+             start: float = 1.0, end: float | None = None, sigma: float = 1.5,
              isolated: bool = False, weighting: str = DEFAULT_BIN_WEIGHTING,
              method: str = "fit", truncation_correction: bool = True,
              min_counts: float | None = 100, coverage: float = 0.9,
@@ -2915,7 +3008,7 @@ class PTU:
 
     def fit_lifetime(self, histogram: Signal, n_exp: int = 2, *, mode: str = "fraction",
                      fraction: float = 0.95, smoothing: float = 2.0,
-                     start: float = 0.0, end: float | None = None,
+                     start: float = 1.0, end: float | None = None,
                      normalize: bool = False, weighting: str = DEFAULT_WEIGHTING,
                      diagnostics: dict[str, float] | None = None,
                      mean_lifetime: str = "intensity", decay_correction: bool = True,
@@ -2928,10 +3021,26 @@ class PTU:
                      **fit_kwargs) -> dict[str, Any]:
         """Fit a lifetime ``histogram`` with ``n_exp`` exponentials.
 
-        The fit window left bound is chosen by ``mode``: ``"fraction"`` (rising
-        edge), ``"inflection"`` or ``"manual"`` (``start``/``end`` in ns). Returns
+        The fit window left bound is chosen by ``mode``: ``"fraction"`` (where
+        the falling edge has dropped to ``fraction`` of the maximum) or
+        ``"manual"`` (``start``/``end`` in ns after the rising edge; the
+        default ``start=1`` begins the window 1 ns after the rise in every
+        histogram, which keeps fits of several histograms comparable). Returns
         the :meth:`~kpfm_pl.fitting.MultiExpFit.to_dict` payload augmented with the
         time/intensity arrays actually fitted.
+
+        **Zero of the time axis.** ``t = 0`` is the rising edge of the
+        histogram: the half-height point of the rise
+        (:func:`~kpfm_pl.utils.decay_zero`), i.e. the moment of excitation.
+        The amplitudes ``A`` are the decay at that moment, so they say how
+        much of each component the excitation produced, and they compare
+        between histograms (the histogram maximum, used before version
+        1.24.0, lies a different, noise-dependent time after the excitation
+        in every histogram). The tail fit extrapolates from the window start
+        back to the rise. ``out["shifted_histogram_x"]`` is the time of every
+        bin after the rise, ``out["zero_ns"]`` the position of the rise on
+        the lifetime axis and ``out["zero_from"]`` ``"rise"``, or
+        ``"maximum"`` (with a warning) when no rise was found.
 
         ``weighting="mle"`` (default) fits by Poisson maximum likelihood,
         which stays unbiased at low photon numbers (works with ``normalize``
@@ -2978,7 +3087,7 @@ class PTU:
         counts per bin; one more parameter in the BIC), for a pedestal the
         dark counts do not cover (afterpulsing, stray light, emission much
         slower than the laser period). ``prerise`` also fits the bins that
-        lie more than ``prerise_gap`` ns before the histogram maximum. With
+        lie more than ``prerise_gap`` ns before the rising edge. With
         periodic excitation they hold the tail of the previous pulse, so
         they enter the fit at their time since that pulse, ``t + T``
         (``out["t_model"]``; ``out["t_fit"]`` keeps the plot position), and
@@ -3005,9 +3114,12 @@ class PTU:
         and fitted over the whole laser period, including the rising edge
         (:class:`~kpfm_pl.fitting.IRFReconvolutionFit`). The IRF must have the
         same TCSPC resolution and laser period, and the lifetime window must
-        cover a whole period. ``mode="fraction"``/``"inflection"`` then fit
+        cover a whole period. ``mode="fraction"`` then fits
         the whole period (except the seam bins), ``"manual"`` the
-        bins between ``start`` and ``end``. The IRF shift ``δ`` is fitted
+        bins between ``start`` and ``end`` after the rise (choose a negative
+        ``start`` so the rise and some bins before it are fitted). The
+        amplitudes refer to the fitted position of the IRF, so the zero of
+        the time axis does not change them. The IRF shift ``δ`` is fitted
         (``irf_shift`` fixes it, in ns); ``fit_background`` also fits the
         constant background ``B`` (otherwise fixed from the dark counts) and
         ``fit_scatter`` a scattered-light contribution ``s`` (counts shaped
@@ -3035,8 +3147,9 @@ class PTU:
                 fit_scatter=fit_scatter, irf_shift=irf_shift, irf_background=irf_background,
                 exclude_seam=exclude_seam, **fit_kwargs)
         y = np.asarray(histogram["y"], dtype=float)
-        t0 = histogram["x"][np.argmax(y)]
-        t_ns = (histogram["x"] - t0) * 1e9
+        # t = 0 at the rising edge (the excitation): the amplitudes refer to it.
+        t_ns, zero_ns, zero_found = self._rise_axis(
+            np.asarray(histogram["x"], dtype=float) * 1e9, y)
 
         mask = fit_window_mask(t_ns, y, mode, fraction=fraction,
                                smoothing=smoothing, start=start, end=end)
@@ -3070,8 +3183,9 @@ class PTU:
                          mean_lifetime=mean_lifetime, decay_correction=decay_correction,
                          period=self._period_ns())
         out.update({"shifted_histogram_x": t_ns, "t_fit": t_fit, "y_fit": y_fit,
-                    "t_model": t_model[mask],
-                    "left_bound_ns": float(t_ns[tail][0]), "weighting": weighting,
+                    "t_model": t_model[mask], "zero_ns": zero_ns,
+                    "zero_from": "rise" if zero_found else "maximum",
+                    "left_bound_ns": float(np.min(t_ns[tail])), "weighting": weighting,
                     "lifetime_shift_ns": self.lifetime_shift_ns,
                     "exclude_seam": bool(exclude_seam), **self._seam_report(t_ns, seam),
                     **self._channel_report(),
@@ -3080,6 +3194,9 @@ class PTU:
                     "background_err": float(out.get("offset_err", 0.0)) * norm,
                     "prerise": bool(prerise), "prerise_points": int(np.count_nonzero(pre)),
                     "prerise_gap_ns": float(prerise_gap) if prerise else None})
+        if out.get("warnings") is not None:
+            out["warnings"] = (_decayed_before_window(out.get("tau"), out["left_bound_ns"])
+                               + list(out["warnings"]))
         return out
 
     def _mle_outcome(self, fit: MultiExpFit, weighting: str) -> str:
@@ -3319,7 +3436,7 @@ class PTU:
         wrap = self._period_grid()
         seam = self._seam_mask(y.size, exclude_seam)
         x = np.asarray(histogram["x"], dtype=float)
-        t_ns = (x - x[int(np.argmax(y))]) * 1e9
+        t_ns, zero_ns, zero_found = self._rise_axis(x * 1e9, y)
         t_p, y_p = t_ns[:wrap], y[:wrap]
         if mode == "manual":
             mask = fit_window_mask(t_p, y_p, "manual", start=start, end=end)
@@ -3340,6 +3457,7 @@ class PTU:
                          diagnostics=diagnostics, mean_lifetime=mean_lifetime,
                          decay_correction=decay_correction, period=self._period_ns())
         out.update({"shifted_histogram_x": t_ns, "t_fit": t_p[mask], "y_fit": y_p[mask],
+                    "zero_ns": zero_ns, "zero_from": "rise" if zero_found else "maximum",
                     "left_bound_ns": float(t_p[mask][0]), "weighting": weighting,
                     "lifetime_shift_ns": self.lifetime_shift_ns, "irf_t_ns": t_p,
                     "period": self.rep_time * 1e9 if decay_correction else None,
