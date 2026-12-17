@@ -128,6 +128,14 @@ _BINTIME_TOOLTIP = ("Width of the time bins that are fitted (one lifetime each).
                     "another bin time their count ranges are scaled by the ratio of the "
                     "bin times (approximate for blinking: a longer bin mixes on and off "
                     "periods). The displayed time trace keeps its bin time.")
+#: Appended to every *Fit start* tooltip: what the modes do with the IRF.
+_FIT_START_IRF_TOOLTIP = (
+    "\n\nWith 'use IRF (reconvolution)' only Manual matters: 'Falling edge' and "
+    "'Inflection point' both fit the whole laser period (rising edge included), "
+    "Manual fits only start…end. For Manual with the IRF, choose a negative start "
+    "so the rising edge and some bins before it are fitted.")
+#: Appended to the *Edge fraction* / *Smoothing* tooltips.
+_EDGE_IRF_TOOLTIP = "\nNot used with the IRF."
 _PRERISE_GAP_TOOLTIP = ("The fitted bins before the rise end this far before the histogram "
                         "maximum, which keeps the rising edge itself out of the fit.")
 _SEAM_TOOLTIP = ("Leave out the lifetime bins that are not fully inside one laser period: "
@@ -704,12 +712,14 @@ class PTUTab(BaseTab):
         f.add_choice("mode", "Fit start", model.FIT_MODES, "fraction",
                      tooltip="How the start of the fit window is chosen (the lifetime "
                              "trace and the FLID have their own fit windows).\n"
-                             "Manual: drag on the histogram plot or enter start/end.")
+                             "Manual: drag on the histogram plot or enter start/end."
+                             + _FIT_START_IRF_TOOLTIP)
         f.add_float("fraction", "Edge fraction", 0.95, maximum=1.0, step=0.05, decimals=2,
                     tooltip="Fit starts after the maximum, where the decay has fallen "
-                            "to this fraction of the maximum.")
+                            "to this fraction of the maximum." + _EDGE_IRF_TOOLTIP)
         f.add_float("smoothing", "Smoothing", 2.0, maximum=50, step=0.5, decimals=1,
-                    tooltip="Smoothing applied to the histogram before locating the start.")
+                    tooltip="Smoothing applied to the histogram before locating the start."
+                            + _EDGE_IRF_TOOLTIP)
         f.add_float("start", "Start", 0.0, minimum=-1000, maximum=1000, step=0.5,
                     decimals=2, suffix=" ns", tooltip="Fit window start, relative to the "
                                                       "histogram maximum.")
@@ -783,12 +793,14 @@ class PTUTab(BaseTab):
                                             "'Lifetime fit' and the FLID.")
         f.add_choice("mode", "Fit start", model.FIT_MODES, "fraction",
                      tooltip="How the start of the lifetime trace's fit window is chosen, "
-                             "on the summed histogram of the fitted time bins.")
+                             "on the summed histogram of the fitted time bins."
+                             + _FIT_START_IRF_TOOLTIP)
         f.add_float("fraction", "Edge fraction", 0.95, maximum=1.0, step=0.05, decimals=2,
                     tooltip="Window starts after the maximum, where the decay has fallen "
-                            "to this fraction of the maximum.")
+                            "to this fraction of the maximum." + _EDGE_IRF_TOOLTIP)
         f.add_float("smoothing", "Edge smoothing", 2.0, maximum=50, step=0.5, decimals=1,
-                    tooltip="Smoothing applied to the histogram before locating the start.")
+                    tooltip="Smoothing applied to the histogram before locating the start."
+                            + _EDGE_IRF_TOOLTIP)
         f.add_float("start", "Start", 0.0, minimum=-1000, maximum=1000, step=0.5,
                     decimals=2, suffix=" ns", tooltip="Window start, relative to the "
                                                       "histogram maximum.")
@@ -863,13 +875,14 @@ class PTUTab(BaseTab):
                                             "histogram maximum) is fitted or averaged.")
         f.add_choice("mode", "Fit start", model.FIT_MODES, "fraction",
                      tooltip="How the start of the FLID's fit window is chosen, on the "
-                             "summed histogram of all mapped time bins.")
+                             "summed histogram of all mapped time bins."
+                             + _FIT_START_IRF_TOOLTIP)
         f.add_float("fraction", "Edge fraction", 0.95, maximum=1.0, step=0.05, decimals=2,
                     tooltip="Window starts after the maximum, where the decay has fallen "
-                            "to this fraction of the maximum.")
+                            "to this fraction of the maximum." + _EDGE_IRF_TOOLTIP)
         f.add_float("smoothing", "Edge smoothing", 2.0, maximum=50, step=0.5, decimals=1,
                     tooltip="Smoothing applied to the histogram before locating the "
-                            "start (not the map smoothing).")
+                            "start (not the map smoothing)." + _EDGE_IRF_TOOLTIP)
         f.add_float("start", "Start", 0.0, minimum=-1000, maximum=1000, step=0.5,
                     decimals=2, suffix=" ns", tooltip="Window start, relative to the "
                                                       "histogram maximum.")

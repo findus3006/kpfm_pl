@@ -631,3 +631,12 @@ def test_lifetime_trace_of_all_rois_reuses_the_flid_fits(window, qtbot, tab):
     # one marker series per ROI, in the ROI's colour
     ax = tab.lt_plot.figure.axes[0]
     assert len([line for line in ax.get_lines() if line.get_marker() == "."]) == 2
+
+
+def test_fit_start_tooltips_explain_the_irf(window):
+    """Every fit-window form says which fit-start settings matter with the IRF."""
+    tab = window.tab_widgets[0]
+    for form in (tab.fit_form, tab.lt_form, tab.flid_form):
+        assert "only Manual matters" in form.fields["mode"].toolTip()
+        for key in ("fraction", "smoothing"):
+            assert "Not used with the IRF" in form.fields[key].toolTip()
