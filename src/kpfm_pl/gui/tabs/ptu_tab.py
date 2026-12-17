@@ -141,9 +141,9 @@ _FIT_START_TOOLTIP = (
 #: Appended to every *Fit start* tooltip: what the modes do with the IRF.
 _FIT_START_IRF_TOOLTIP = (
     "\n\nWith 'use IRF (reconvolution)' only Manual matters: 'Falling edge' fits the "
-    "whole laser period (rising edge included), Manual fits only start…end. For Manual "
-    "with the IRF, choose a negative start so the rising edge and some bins before it "
-    "are fitted.")
+    "whole laser period (rising edge included), Manual fits only start…end. With the IRF "
+    "the start defaults to -2 ns, so the rising edge and some bins before it are fitted "
+    "(switching the IRF on or off changes a default start, not one you entered).")
 #: Appended to the *Edge fraction* / *Smoothing* tooltips.
 _EDGE_IRF_TOOLTIP = "\nNot used with the IRF."
 _PRERISE_GAP_TOOLTIP = ("The fitted bins before the rise end this far before the rising "
@@ -295,6 +295,7 @@ class PTUTab(BaseTab):
         self._build_fit_group()
         self._build_lifetime_group()
         self._build_flid_group()
+        self._sync_manual_starts()
 
         self.plots.addTab(self.trace_plot, "Time trace && ROIs")
         self.plots.addTab(self.int_plot, "Intensity histogram")
@@ -730,7 +731,8 @@ class PTUTab(BaseTab):
         f.add_float("smoothing", "Smoothing", 2.0, maximum=50, step=0.5, decimals=1,
                     tooltip="Smoothing applied to the histogram before locating the start."
                             + _EDGE_IRF_TOOLTIP)
-        f.add_float("start", "Start", 1.0, minimum=-1000, maximum=1000, step=0.5,
+        f.add_float("start", "Start", model.MANUAL_START, minimum=-1000, maximum=1000,
+                    step=0.5,
                     decimals=2, suffix=" ns", tooltip="Fit window start in ns after the "
                                                       "rising edge (half height of the rise).")
         f.add_optional_float("end", "End", None, maximum=1000, step=1, decimals=2,
@@ -812,7 +814,8 @@ class PTUTab(BaseTab):
         f.add_float("smoothing", "Edge smoothing", 2.0, maximum=50, step=0.5, decimals=1,
                     tooltip="Smoothing applied to the histogram before locating the start."
                             + _EDGE_IRF_TOOLTIP)
-        f.add_float("start", "Start", 1.0, minimum=-1000, maximum=1000, step=0.5,
+        f.add_float("start", "Start", model.MANUAL_START, minimum=-1000, maximum=1000,
+                    step=0.5,
                     decimals=2, suffix=" ns", tooltip="Window start in ns after the rising "
                                                       "edge (half height of the rise).")
         f.add_optional_float("end", "End", None, maximum=1000, step=1, decimals=2,
@@ -895,7 +898,8 @@ class PTUTab(BaseTab):
         f.add_float("smoothing", "Edge smoothing", 2.0, maximum=50, step=0.5, decimals=1,
                     tooltip="Smoothing applied to the histogram before locating the "
                             "start (not the map smoothing)." + _EDGE_IRF_TOOLTIP)
-        f.add_float("start", "Start", 1.0, minimum=-1000, maximum=1000, step=0.5,
+        f.add_float("start", "Start", model.MANUAL_START, minimum=-1000, maximum=1000,
+                    step=0.5,
                     decimals=2, suffix=" ns", tooltip="Window start in ns after the rising "
                                                       "edge (half height of the rise).")
         f.add_optional_float("end", "End", None, maximum=1000, step=1, decimals=2,
@@ -1085,6 +1089,24 @@ class PTUTab(BaseTab):
         self.irf_note.setVisible(bool(note))
         if has:
             self.ctx.settings.setValue(_IRF_USE_KEY, "true" if use else "false")
+        self._sync_manual_starts()
+
+    def _sync_manual_starts(self) -> None:
+        """Default manual window start: 1 ns after the rise, -2 ns with the IRF.
+
+        A reconvolution fit must include the rising edge and some bins before
+        it. Only a start that still holds the other default is changed, so a
+        value typed by the user is kept.
+        """
+        if not hasattr(self, "irf_form"):
+            return
+        use = bool(self.irf_form.value("use"))
+        new, old = ((model.MANUAL_START_IRF, model.MANUAL_START) if use
+                    else (model.MANUAL_START, model.MANUAL_START_IRF))
+        for name in ("fit_form", "lt_form", "flid_form"):
+            form = getattr(self, name, None)
+            if form is not None and form.value("start") == old:
+                form.set_value("start", new)
 
     def _irf_for_bins(self, handle):
         """Per-bin settings from the last lifetime fit, or ``None`` (with a warning).

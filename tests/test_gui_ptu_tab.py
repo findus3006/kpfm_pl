@@ -428,6 +428,26 @@ def test_flid_maps_redraw_without_refit_square_and_pop_out(window, qtbot, tab, m
     assert len(tab._popouts) == 2
 
 
+def test_manual_start_default_follows_the_irf(window, qtbot, tab, monkeypatch):
+    forms = (tab.fit_form, tab.lt_form, tab.flid_form)
+    assert all(f.value("start") == model.MANUAL_START == 1.0 for f in forms)
+    monkeypatch.setattr(window.ctx, "open_file_dialog", lambda *a, **k: str(PULSE))
+    tab.choose_irf()
+    _wait(window, qtbot, lambda: tab.irf is not None)
+    # with the IRF the reconvolution must see the rise: -2 ns
+    assert tab.irf_form.value("use")
+    assert all(f.value("start") == model.MANUAL_START_IRF == -2.0 for f in forms)
+    # a start typed by the user is kept when the IRF is switched off and on
+    tab.lt_form.set_value("start", 0.5)
+    tab.irf_form.set_value("use", False)
+    assert tab.fit_form.value("start") == 1.0 and tab.flid_form.value("start") == 1.0
+    assert tab.lt_form.value("start") == 0.5
+    tab.irf_form.set_value("use", True)
+    assert tab.fit_form.value("start") == -2.0 and tab.lt_form.value("start") == 0.5
+    tab.clear_irf()
+    assert tab.fit_form.value("start") == 1.0
+
+
 def test_irf_file_reconvolution_and_per_bin_reuse(window, qtbot, tab, tmp_path, monkeypatch):
     messages = []
     window.ctx.log.message.connect(lambda text, level: messages.append((text, level)))

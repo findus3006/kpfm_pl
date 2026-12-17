@@ -202,6 +202,34 @@ None of these depends on where `t = 0` of the time axis is put: the fit
 places the IRF itself (`δ`). The axis of the plot still starts at the
 rising edge, as for the tail fit.
 
+### Example: a quantum-dot power series
+
+A single quantum dot (MultiHarp 150, two MPD detectors summed, 10 MHz,
+40 ps bins), ten powers of 300 s each, fitted per power window. The IRF was
+recorded six days earlier with identical input settings (FWHM 0.73 ns, the
+same for both detectors and their sum; 0.016 % of its counts 2–5 ns after the
+peak). The detectors were aligned on opening in both files (−5 ps and +5 ps,
+no alignment warning). The fitted IRF shift was `δ` = −0.03 to −0.06 ns at
+every power with enough photons, i.e. the setup had not drifted.
+
+| Power | Tail fit, 2 exp from 1 ns: `τ` (ns), `τ_int` | Reconvolution, 3 exp + `B`: `τ` (ns), `τ_int` | χ²ᵣ |
+|---|---|---|---|
+| 2nd | 11.1, 28.9; 20.4 | 0.88, 5.2, 18.6; 17.1 | 1.06 |
+| 5th | 2.8, 19.9; 18.6 | 0.85, 7.1, 18.9; 17.5 | 1.07 |
+| 8th | 1.9, 19.2; 15.8 | 0.57, 6.4, 18.1; 13.4 | 1.36 |
+| 9th | 4.5, 39.7; 30.8 | 0.41, 5.1, 24.0; 17.4 | 1.22 |
+
+The reconvolution finds a component of 0.4–0.9 ns, about the IRF width, that
+grows with power (amplitude fraction 0.2 at the 2nd, 0.86 at the 9th power;
+probably the biexciton, see
+[g2_antibunching.md](g2_antibunching.md)). The tail fit cannot resolve it. It merges it
+with the intermediate component into a lifetime that jumps from power to
+power, and its `τ_int` comes out 1–13 ns too long. By BIC, three components
+were needed from the 2nd power on. At high power the residuals keep some
+structure in the first 3 ns (χ²ᵣ up to 1.4). Possible causes: a further fast
+component, or an IRF whose shape differs slightly from the response at the
+emission wavelength.
+
 ## 7. Pitfalls specific to `kpfm_pl` data
 
 - **Settings mismatch.** The IRF file and the sample file must have the same
@@ -223,8 +251,8 @@ rising edge, as for the tail fit.
 - **Fit window.** A reconvolution fit must include the rising edge and some
   bins before it. *Falling edge (fraction)* therefore fits the whole
   period; *Manual* fits only the bins between start and end, in ns after the
-  rising edge. Choose a negative start, so that the rise and some bins
-  before it are fitted.
+  rising edge. With *use IRF* the GUI's start defaults to −2 ns (1 ns without
+  the IRF), so that the rise and some bins before it are fitted.
 
 ## 8. What `kpfm_pl` fits
 

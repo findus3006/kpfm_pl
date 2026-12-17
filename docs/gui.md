@@ -237,7 +237,8 @@ fit window starts:
   on a flat, noisy top (slow decays, few photons) it starts at a different
   time in every histogram.
 - *Manual (start/end after the rise)*: *Start* and *End* in ns after the
-  rising edge (default start 1 ns, end = end of the histogram), or drag
+  rising edge (default start 1 ns, −2 ns with *use IRF* so that the
+  reconvolution sees the rise; end = end of the histogram), or drag
   across the histogram plot. One start for every histogram keeps a series
   of fits comparable, e.g. *Each ROI separately* over a power series.
 

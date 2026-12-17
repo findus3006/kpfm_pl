@@ -111,6 +111,10 @@ HISTOGRAM_SOURCES = (("all", "Whole time trace"), ("on", "On state"), ("off", "O
 ROI_SOURCES = (("rois", "All ROIs combined"), ("each", "Each ROI separately"))
 FIT_MODES = (("fraction", "Falling edge (fraction)"),
              ("manual", "Manual (start/end after the rise)"))
+#: Default start of the manual fit window (ns after the rise): tail fits begin
+#: after the rise, reconvolution fits (IRF) must include it and the bins before.
+MANUAL_START = 1.0
+MANUAL_START_IRF = -2.0
 WEIGHTINGS = (("mle", "Poisson MLE (maximum likelihood)"),
               ("poisson", "Poisson least squares (1/√counts)"),
               ("none", "None (plain least squares)"))

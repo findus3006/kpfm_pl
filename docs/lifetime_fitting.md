@@ -67,11 +67,20 @@ shifted by several ns when plotted together. With the rising edge as zero,
 the amplitudes of different histograms refer to the same moment and can be
 compared.
 
-The half-height point is the excitation time for components much longer than
-the IRF. For a component only a little longer than the IRF the measured
-rise moves slightly later, by up to about the IRF width, which changes its
-amplitude by `exp(δ/τ)` (about 10 % for δ = 0.2 ns and τ = 2 ns). The IRF
-reconvolution has no such limit: it fits the position of the IRF itself.
+How exactly is the half-height point the excitation? For a decay much
+slower than the IRF the rise is the IRF summed up over time, and its half
+height is the centre of the IRF, i.e. the excitation. The faster the decay,
+the more the rise follows the IRF itself, and the half-height point moves
+**earlier**, towards half height of the IRF's own rising edge: at most by
+half the IRF width (FWHM). A component of lifetime `τ` then gets an amplitude
+too large by `exp(ε/τ)` for a shift `ε`. Checked on a quantum-dot power
+series with a recorded IRF (FWHM 0.73 ns): relative to the excitation found
+by the reconvolution fit, the half-height point was −0.01 ns at low power
+(slow decay) and −0.20 ns at high power (a 0.4–0.6 ns component dominating).
+The 0.6 ns component is then overestimated by `exp(0.2/0.6)` ≈ 1.4. This is
+far less than with the maximum as zero, but a tail fit cannot resolve such a
+component anyway. The IRF reconvolution has no such limit: it fits the
+position of the IRF itself.
 
 **Fit window.** The window starts after the rise so that the rising edge
 and the IRF-shaped top are left out:
